@@ -1292,7 +1292,8 @@ Automated coverage:
 
 Current Pi live-model gate:
 
-- Local Pi 1.5.2 loaded the source extension, but OpenAI Codex authentication was expired.
-- The authenticated Hugging Face fallback was unavailable because the account had no inference credits.
-- Current-release Pi live semantic, resume/fork, `/tasks`, and `/quit` dogfood is therefore explicitly skipped and still blocks the 0.3.2 GitHub release under `docs/RELEASE_PROCESS.md`.
-- The complete Pi 1.4.0 lifecycle, semantic, resume/fork, installed-package, and clean-exit evidence remains recorded under the 0.3.1 section; it is not relabeled as a 0.3.2 pass.
+- Local Pi 1.5.2 used `openai-codex/gpt-5.6-sol`.
+- Static `/tasks doctor` reported `READY via Pi chat` without inference. Explicit `/tasks doctor live` passed through Pi chat in 5,702 ms with 960 tokens and unchanged task state.
+- Task creation persisted version 2 `pi_chat` semantic provenance, same-session resume updated `T1` to 50%, and `task_list` returned the persisted state.
+- Interactive `/tasks` rendered `T1` at 50%, and `/quit` exited with code 0.
+- A real Pi fork restored `T1` at 50% and returned it through `task_list`.

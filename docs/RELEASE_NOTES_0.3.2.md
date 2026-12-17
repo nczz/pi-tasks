@@ -20,6 +20,7 @@ The OMP APIs used by `pi-tasks` remain available at both ends of the supported r
 - Source and compiled import smoke checks.
 - Package dry-run and clean tarball install/import.
 - Focused real OMP 18.14.1 and 19.7.1 task creation/update checks.
+- Real Pi 1.5.2 semantic diagnostics, task creation/update, same-session resume, `/tasks`, fork replay, and clean `/quit`.
 - Real OMP 19.7.1 target-session and `/new` state restoration checks.
 
 npm publication remains a manual maintainer action.

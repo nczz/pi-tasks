@@ -1033,15 +1033,16 @@ Verified locally:
 
 Verified with real Pi and Oh My Pi dogfood:
 
-- Pi 1.4.0 and OMP 18.14.1 covered healthy startup, static and live semantic diagnostics, task creation and updates, `/tasks`, same-session resume, and clean `/quit`;
-- Pi 1.4.0 fork replay restored the active task, and its installed-package smoke loaded `node_modules/pi-tasks/dist/index.js`;
+- Pi 1.5.2 and OMP 18.14.1/19.7.1 covered task creation and updates, `/tasks`, same-session resume, and clean `/quit`;
+- Pi 1.5.2 static `/tasks doctor` reported Pi chat readiness without inference, and `/tasks doctor live` passed through `openai-codex/gpt-5.6-sol` with unchanged task state;
+- Pi 1.5.2 fork replay restored active `T1` at 50%;
 - focused OMP 18.14.1 and 19.7.1 checks created and updated tasks with dynamically activated extension tools;
 - OMP 19.7.1 replayed the exact target branch on an explicit session switch and cleared task state on `/new`;
 - the 0.3.2 automated release gate covered 114 unit tests, 7 native Pi SDK 1.10.0 tests, both import smokes, package dry-run, clean tarball install/import, and dependency audit.
 
 Remaining runtime coverage:
 
-- the local Pi 1.5.2 live-model release dogfood is blocked by expired OpenAI Codex credentials and exhausted Hugging Face inference credits; a successful current-release Pi live run remains required before publishing the 0.3.2 GitHub release.
+- none known for the 0.3.2 release scope.
 
 ## 21. Documentation Completeness Assessment
 
