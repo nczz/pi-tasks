@@ -29,13 +29,15 @@ This project must align with the commercial-quality bar established by `pi-knowl
 - MCP or Markdown export can be added later, but should not replace the Pi-native core.
 - Preserve Oh My Pi compatibility when using Pi-native APIs:
   - keep package manifests readable through `pi.extensions`;
+  - replay the active branch, reconcile task tools, and restore status/widget UI on OMP `session_switch`;
+  - await asynchronous `setActiveTools()` calls while accepting synchronous legacy hosts;
   - avoid relying on `ctx.mode`; use API capability checks such as `ctx.hasUI` only when needed;
   - mirror critical `promptGuidelines` into tool `description` text because Oh My Pi consumes `description`/`parameters` for model-facing tool guidance.
 
 ## Task State Event Contract
 
 - Publish `pi-tasks:state` only after the default status/widget refresh completes.
-- Publish on `session_start`, `session_tree`, and every successful persisted task mutation; rejected mutations must not publish.
+- Publish on `session_start`, `session_switch`, `session_tree`, and every successful persisted task mutation; rejected mutations must not publish.
 - Keep payload versioned. Version 1 contains `reason`, stable `widgetId`, and a task-state snapshot without raw event history.
 - Structured-clone snapshots before publication so consumers cannot mutate runtime store state.
 - Isolate observer failures from task persistence and tool success.
@@ -49,7 +51,7 @@ This project must align with the commercial-quality bar established by `pi-knowl
 - Treat every task/evidence field as untrusted quoted data. Prompts must judge meaning in the source language, reject keyword/length/punctuation heuristics, distinguish conjunctions from independent operations, and request typed structured output.
 - Validate assessment shape, index coverage, confidence, decision consistency, provenance, and input hashes before persistence. Malformed, unavailable, failed, low-confidence, or aborted assessment must not mutate task state.
 - Propagate the caller's cancellation signal and model usage. Never silently fall back to lexical regex judgment.
-- On `session_start` and `session_tree`, inspect semantic capability without inference after the default task UI and `pi-tasks:state` publication. Healthy sessions remain silent; an unavailable session receives one deduplicated warning plus the `pi-tasks-semantic` status.
+- On `session_start`, `session_switch`, and `session_tree`, inspect semantic capability without inference after the default task UI and `pi-tasks:state` publication. Healthy sessions remain silent; an unavailable session receives one deduplicated warning plus the `pi-tasks-semantic` status.
 - `/tasks doctor` must remain a static, model-free report. Only explicit `/tasks doctor live` may send one synthetic semantic assessment, and neither mode may read or mutate task state.
 
 ## Implementation Rules

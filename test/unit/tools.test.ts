@@ -43,6 +43,7 @@ function createHarness(
 	options: {
 		dynamicTools?: boolean;
 		semanticRuntime?: Pick<ExtensionContext, "modelRegistry" | "model">;
+		setActiveTools?: (names: string[]) => Promise<void> | void;
 	} = {},
 ) {
 	const tools = new Map<string, ToolDefinition<Record<string, unknown>>>();
@@ -68,7 +69,8 @@ function createHarness(
 			getActiveTools: () => activeTools,
 			getAllTools: () =>
 				[...tools.values()].map((tool) => ({ name: tool.name })),
-			setActiveTools: (names: string[]) => {
+			setActiveTools: async (names: string[]) => {
+				await options.setActiveTools?.(names);
 				activeTools.splice(0, activeTools.length, ...names);
 			},
 		});
@@ -96,7 +98,7 @@ function createHarness(
 	};
 	const store = createTaskRuntimeStore();
 	registerTaskTools(pi, store, new FixedIds());
-	return { tools, entries, ctx, store, ui };
+	return { tools, entries, ctx, store, ui, pi, activeTools };
 }
 
 async function execute(
@@ -164,6 +166,46 @@ describe("registered task tools", () => {
 		expect(evidence.description).toBe(
 			"Attach verification evidence to a task and optionally satisfy acceptance criteria.",
 		);
+	});
+
+	it("awaits asynchronous task-tool activation before task creation returns", async () => {
+		const activationStarted = Promise.withResolvers<void>();
+		const activationGate = Promise.withResolvers<void>();
+		const { activeTools, ctx, tools } = createHarness({
+			dynamicTools: true,
+			setActiveTools: async () => {
+				activationStarted.resolve();
+				await activationGate.promise;
+			},
+		});
+		const pending = execute(
+			requireTool(tools, "task_plan"),
+			{
+				title: "Async activation",
+				objective: "Wait for native task-tool activation",
+				acceptance_criteria: ["Task controls are active before return"],
+				plan_steps: [
+					{
+						text: "Activate task controls",
+						expectedOutput: "The active tool roster contains task_update",
+						evidenceRequired: true,
+					},
+				],
+			},
+			ctx,
+		);
+		let settled = false;
+		void pending.then(() => {
+			settled = true;
+		});
+
+		await activationStarted.promise;
+		expect(settled).toBe(false);
+		activationGate.resolve();
+
+		const result = await pending;
+		expect(result.isError).not.toBe(true);
+		expect(activeTools).toContain("task_update");
 	});
 
 	it("uses an omp-compatible task_evidence schema with required quality fields", () => {

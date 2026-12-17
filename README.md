@@ -163,14 +163,17 @@ Oh My Pi discovers extension packages through the same manifest shape:
 No separate `omp` manifest is required. `pi-tasks` uses the Pi-native APIs that
 Oh My Pi exposes: `registerTool`, `registerCommand`, `appendEntry`,
 `ctx.sessionManager.getBranch()`, `ctx.ui.setStatus`, `ctx.ui.setWidget`, and
-the `session_start`, `session_tree`, and `session_before_compact` lifecycle
-events.
+the `session_start`, `session_switch`, `session_tree`, and
+`session_before_compact` lifecycle events. On an in-process `/new`, `/resume`,
+`ctx.newSession()`, or `ctx.switchSession()`, pi-tasks replays the target branch,
+reconciles the active task tools, and restores conversation-scoped status/widget
+UI before publishing `pi-tasks:state`.
 
 Because Oh My Pi renders model-facing tool guidance from `description` and
 `parameters`, the initial `task_plan` and `task_resume` entrypoints mirror
 their critical guidance into descriptions. Lazily activated controls keep only
-compact descriptions so native Pi can add them without active-only prompt
-metadata.
+compact descriptions. Tool activation is awaited on hosts that return a promise,
+while synchronous legacy implementations remain supported.
 
 ### Native semantic assessment
 
@@ -200,12 +203,12 @@ the same data-handling policy as the active OMP conversation. If all native
 boundaries are unavailable or return invalid output, the mutation fails closed
 with a retry instead of reverting to regex heuristics.
 
-On `session_start` and `session_tree`, pi-tasks performs a static capability
-preflight. It inspects Pi classifier metadata and the presence of Pi chat or OMP
-ephemeral APIs without sending a model request. Healthy sessions stay silent. If
-no native assessor is available, a deduplicated warning and
-`pi-tasks-semantic` status direct the user to `/tasks doctor` before a protected
-mutation can fail.
+On `session_start`, `session_switch`, and `session_tree`, pi-tasks performs a
+static capability preflight. It inspects Pi classifier metadata and the presence
+of Pi chat or OMP ephemeral APIs without sending a model request. Healthy
+sessions stay silent. If no native assessor is available, a deduplicated warning
+and `pi-tasks-semantic` status direct the user to `/tasks doctor` before a
+protected mutation can fail.
 
 `/tasks doctor` displays the three-strategy capability matrix without inference.
 `/tasks doctor live` is an explicit opt-in synthetic assessment that reports the

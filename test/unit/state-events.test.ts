@@ -219,6 +219,39 @@ describe("task state event hook", () => {
 		expect(emitted.at(-1)?.reason).toBe("session_tree");
 	});
 
+	it("replays the target branch and replaces stale UI state on session switch", async () => {
+		const { branchEvents, ctx, emitted, handlers, operations, ui } =
+			createHarness([createEvent]);
+
+		await handlers.get("session_start")?.({}, ctx);
+		expect(emitted.at(-1)?.state.activeTaskId).toBe("T1");
+
+		branchEvents.splice(0);
+		operations.length = 0;
+		await handlers.get("session_switch")?.({}, ctx);
+
+		expect(operations).toEqual([
+			"status",
+			"widget",
+			"event",
+			"semantic-status",
+		]);
+		expect(emitted.at(-1)).toMatchObject({
+			version: 1,
+			reason: "session_switch",
+			state: { tasks: {} },
+		});
+		expect(emitted.at(-1)?.state.activeTaskId).toBeUndefined();
+
+		branchEvents.push(createEvent);
+		await handlers.get("session_switch")?.({}, ctx);
+		expect(emitted.at(-1)).toMatchObject({
+			reason: "session_switch",
+			state: { activeTaskId: "T1" },
+		});
+		expect(ui.widget?.join("\n")).toContain("Active task: T1");
+	});
+
 	it.each(["context-first", "state-first"] as const)(
 		"lets a subscriber own the final widget when %s",
 		async (order) => {
@@ -234,10 +267,11 @@ describe("task state event hook", () => {
 		},
 	);
 
-	it("warns once when startup and tree replay lack a native semantic strategy", async () => {
+	it("warns once when lifecycle replay lacks a native semantic strategy", async () => {
 		const { ctx, handlers, notifications, statuses } = createHarness([], {});
 
 		await handlers.get("session_start")?.({}, ctx);
+		await handlers.get("session_switch")?.({}, ctx);
 		await handlers.get("session_tree")?.({}, ctx);
 
 		expect(notifications).toEqual([

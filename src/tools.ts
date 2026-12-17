@@ -188,7 +188,7 @@ const registeredTaskToolNames = new WeakMap<ExtensionAPI, Set<string>>();
 interface ToolActivationApi {
 	getActiveTools(): string[];
 	getAllTools(): Array<{ name: string }>;
-	setActiveTools(names: string[]): void;
+	setActiveTools(names: string[]): Promise<void> | void;
 }
 
 function hasToolActivationApi(
@@ -262,27 +262,31 @@ function configuredTaskTools(
 	return [...names].filter((name) => available.has(name));
 }
 
-function setTaskTools(
+async function setTaskTools(
 	pi: ExtensionAPI,
 	api: ToolActivationApi,
 	taskTools: readonly string[],
-): void {
+): Promise<void> {
 	const available = new Set(configuredTaskTools(pi, api));
+	const active = api.getActiveTools();
 	const next = [
-		...api.getActiveTools().filter((name) => !available.has(name)),
+		...active.filter((name) => !available.has(name)),
 		...taskTools.filter((name) => available.has(name)),
 	];
 	const unique = [...new Set(next)];
 	if (
-		unique.length !== api.getActiveTools().length ||
-		unique.some((name, index) => api.getActiveTools()[index] !== name)
+		unique.length !== active.length ||
+		unique.some((name, index) => active[index] !== name)
 	) {
-		api.setActiveTools(unique);
+		await api.setActiveTools(unique);
 	}
 }
 
 /** Reconciles only registered pi-tasks tools without widening host restrictions. */
-export function reconcileTaskTools(pi: ExtensionAPI, state: TaskState): void {
+export async function reconcileTaskTools(
+	pi: ExtensionAPI,
+	state: TaskState,
+): Promise<void> {
 	const api = getToolActivationApi(pi);
 	if (!api) return;
 	try {
@@ -291,20 +295,20 @@ export function reconcileTaskTools(pi: ExtensionAPI, state: TaskState): void {
 			Object.keys(state.tasks).length > 0
 				? taskTools
 				: TASK_ENTRYPOINT_NAMES.filter((name) => taskTools.includes(name));
-		setTaskTools(pi, api, desired);
+		await setTaskTools(pi, api, desired);
 	} catch {
 		// Older compatible hosts keep their existing all-tools behavior.
 	}
 }
 
-function activateTaskTools(pi: ExtensionAPI): void {
+async function activateTaskTools(pi: ExtensionAPI): Promise<void> {
 	const api = getToolActivationApi(pi);
 	if (!api) return;
 	try {
 		const taskTools = configuredTaskTools(pi, api);
 		const active = api.getActiveTools();
 		const added = taskTools.filter((name) => !active.includes(name));
-		if (added.length > 0) api.setActiveTools([...active, ...added]);
+		if (added.length > 0) await api.setActiveTools([...active, ...added]);
 	} catch {
 		// Persistence succeeded; a legacy host must not turn that success into an error.
 	}
@@ -476,7 +480,7 @@ export function registerTaskTools(
 		parameters: Type.Object({}),
 		execute: async () => {
 			if (Object.keys(store.getState().tasks).length > 0) {
-				activateTaskTools(pi);
+				await activateTaskTools(pi);
 			}
 			return textResult(
 				formatTaskResume(store.getState()),
@@ -1261,21 +1265,21 @@ function rejectedMutationResult(
 	};
 }
 
-function appendAndReport(
+async function appendAndReport(
 	pi: ExtensionAPI,
 	store: TaskRuntimeStore,
 	ctx: ExtensionContext,
 	event: TaskEvent,
 	success: string,
-	onPersisted?: () => void,
+	onPersisted?: () => Promise<void> | void,
 	usage?: ModelUsage,
-): ToolResult {
+): Promise<ToolResult> {
 	try {
 		const state = store.append(event, (customType, data) => {
 			pi.appendEntry(customType, data);
 		});
+		await onPersisted?.();
 		updateTaskUi(pi, ctx, state, "task_mutation");
-		onPersisted?.();
 		const warning =
 			event.type === "task.completed" && event.forceWithReason
 				? `\nWarning: forced completion: ${event.forceWithReason}`

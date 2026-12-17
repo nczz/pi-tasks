@@ -1268,3 +1268,31 @@ No remaining runtime coverage gaps are known for the 0.2.8 release scope.
 Known runtime note:
 
 - Long multi-step Pi self-correction prompts can still stall at the external agent layer; short staged prompts are verified and should remain the recommended release dogfood style.
+
+## 0.3.2 OMP Compatibility Dogfood (2026-12-18)
+
+Compatibility range:
+
+- baseline OMP: `18.14.1`
+- latest OMP observed: `19.7.1`
+- native test SDK: Pi `1.10.0`
+
+Focused real OMP checks:
+
+- OMP 18.14.1 and 19.7.1 each created `T1`, awaited dynamic activation of `task_update`, updated the current step to 50%, and listed the persisted state.
+- OMP 19.7.1 switched from an empty conversation to a stored `T1` branch and published `pi-tasks:state` with `reason: "session_switch"`, `activeTaskId: "T1"`, and the restored target-branch task.
+- OMP 19.7.1 `/new` replaced the active `T1` branch with empty task state and zero task custom entries.
+
+Automated coverage:
+
+- 114 unit tests passed, including target-branch replacement and deliberately delayed asynchronous `setActiveTools()` activation.
+- 7 native extension tests passed against Pi SDK 1.10.0.
+- Typecheck, Biome, build, source/dist import, package dry-run, and clean tarball install/import passed.
+- The initially reported Vite advisory was removed by refreshing the lockfile dependency before the final audit.
+
+Current Pi live-model gate:
+
+- Local Pi 1.5.2 loaded the source extension, but OpenAI Codex authentication was expired.
+- The authenticated Hugging Face fallback was unavailable because the account had no inference credits.
+- Current-release Pi live semantic, resume/fork, `/tasks`, and `/quit` dogfood is therefore explicitly skipped and still blocks the 0.3.2 GitHub release under `docs/RELEASE_PROCESS.md`.
+- The complete Pi 1.4.0 lifecycle, semantic, resume/fork, installed-package, and clean-exit evidence remains recorded under the 0.3.1 section; it is not relabeled as a 0.3.2 pass.

@@ -2,10 +2,15 @@
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-18
+
 ### Changed
 - Added verified Pi and Oh My Pi install and upgrade guidance for npm and local sources, targeted updates, explicit-version pins, safe checkout updates, build activation, source verification, and host restarts.
 - Removed volatile competitor counters and unsupported uniqueness claims; added source links and refreshed capability summaries.
 
+### Fixed
+- Replayed the target branch and restored task tools, status, widgets, and state events on Oh My Pi `session_switch`, preventing `/new` and in-process `/resume` from leaking the previous conversation's task state.
+- Awaited asynchronous `setActiveTools()` calls before lifecycle replay and task-tool results complete, while retaining synchronous legacy-host compatibility.
 ## [0.3.1] - 2026-10-31
 
 ### Added

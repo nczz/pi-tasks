@@ -26,10 +26,13 @@ export default function (pi: ExtensionAPI) {
 
 	const replay = async (
 		ctx: ExtensionContext,
-		reason: Extract<TaskStateEventReason, "session_start" | "session_tree">,
+		reason: Extract<
+			TaskStateEventReason,
+			"session_start" | "session_switch" | "session_tree"
+		>,
 	) => {
 		const result = store.replay(ctx.sessionManager.getBranch());
-		reconcileTaskTools(pi, result.state);
+		await reconcileTaskTools(pi, result.state);
 		updateTaskUi(pi, ctx, result.state, reason);
 		if (result.malformedEvents.length > 0) {
 			ctx.ui.notify(
@@ -41,6 +44,7 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	pi.on("session_start", async (_event, ctx) => replay(ctx, "session_start"));
+	pi.on("session_switch", async (_event, ctx) => replay(ctx, "session_switch"));
 	pi.on("session_tree", async (_event, ctx) => replay(ctx, "session_tree"));
 	pi.on("session_before_compact", async (_event, ctx) => {
 		const state = store.getState();

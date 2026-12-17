@@ -989,7 +989,7 @@ The goal can be marked complete only when:
 
 ## 20. Current Implementation Status
 
-As of 2026-10-31, the repo contains the implemented product for:
+As of 2026-12-18, the repo contains the implemented product for:
 
 - typed version 1/2 model and event contracts in `src/model.ts`,
 - pure, model-free reducer replay and transition validation in `src/reducer.ts`,
@@ -1009,6 +1009,8 @@ As of 2026-10-31, the repo contains the implemented product for:
 - targeted scope-field recovery plus drift recording for `scope_change` and `off_plan` activity,
 - duplicate evidence deduplication in tool execution and replay,
 - branch custom-entry replay in `src/store.ts`,
+- deterministic target-branch replay, task-tool reconciliation, and UI restoration on OMP `session_switch`,
+- awaited asynchronous task-tool activation with synchronous legacy-host compatibility,
 - tool registration in `src/tools.ts`,
 - token-efficient tool result rendering that returns compact resume guidance by default,
 - `/tasks` command registration in `src/commands.ts`, with compact default output, explicit `/tasks detail` expansion, and semantic `doctor` modes,
@@ -1029,21 +1031,17 @@ Verified locally:
 - tarball install and `import("pi-tasks")`,
 - `npm audit --audit-level=low` using an isolated npm cache.
 
-Verified with real Pi 1.4.0 and Oh My Pi 18.14.1 dogfood:
+Verified with real Pi and Oh My Pi dogfood:
 
-- healthy startup remained silent in both hosts;
-- static `/tasks doctor` reported Pi chat and OMP ephemeral readiness without inference;
-- live `/tasks doctor live` passed through Pi chat and OMP `runEphemeralTurn()` with native strategy/provider/model provenance and unchanged task state;
-- Pi chat and OMP ephemeral task creation persisted version 2 strategy/provider/model provenance;
-- task updates and `/tasks` rendered in both hosts;
-- same-session resume restored active task custom entries in both hosts;
-- Pi fork replay restored the active task;
-- both interactive TUIs exited cleanly through `/quit`;
-- clean installed-package Pi smoke passed through `node_modules/pi-tasks/dist/index.js`.
+- Pi 1.4.0 and OMP 18.14.1 covered healthy startup, static and live semantic diagnostics, task creation and updates, `/tasks`, same-session resume, and clean `/quit`;
+- Pi 1.4.0 fork replay restored the active task, and its installed-package smoke loaded `node_modules/pi-tasks/dist/index.js`;
+- focused OMP 18.14.1 and 19.7.1 checks created and updated tasks with dynamically activated extension tools;
+- OMP 19.7.1 replayed the exact target branch on an explicit session switch and cleared task state on `/new`;
+- the 0.3.2 automated release gate covered 114 unit tests, 7 native Pi SDK 1.10.0 tests, both import smokes, package dry-run, clean tarball install/import, and dependency audit.
 
 Remaining runtime coverage:
 
-- none known for the 0.3.1 release scope.
+- the local Pi 1.5.2 live-model release dogfood is blocked by expired OpenAI Codex credentials and exhausted Hugging Face inference credits; a successful current-release Pi live run remains required before publishing the 0.3.2 GitHub release.
 
 ## 21. Documentation Completeness Assessment
 
