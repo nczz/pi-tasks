@@ -45,6 +45,7 @@ function createHarness(
 		dynamicTools?: boolean;
 		semanticRuntime?: Pick<ExtensionContext, "modelRegistry" | "model">;
 		setActiveTools?: (names: string[]) => Promise<void> | void;
+		setWidget?: (lines: string[] | undefined) => void;
 	} = {},
 ) {
 	const tools = new Map<string, ToolDefinition<Record<string, unknown>>>();
@@ -92,6 +93,7 @@ function createHarness(
 				ui.status = text;
 			},
 			setWidget: (_key, lines) => {
+				options.setWidget?.(lines);
 				ui.widget = lines;
 			},
 		},
@@ -873,6 +875,73 @@ describe("registered task tools", () => {
 		expect(replayed.getState().tasks.T1?.status).toBe("done");
 	});
 
+	it("reports a committed update when the widget refresh fails", async () => {
+		let failWidget = false;
+		const { tools, entries, ctx, store } = createHarness({
+			setWidget: () => {
+				if (failWidget) throw new Error("widget failed");
+			},
+		});
+		const plan = requireTool(tools, "task_plan");
+		const update = requireTool(tools, "task_update");
+		const created = await execute(
+			plan,
+			{
+				title: "Post-commit recovery",
+				objective: "Verify post-commit recovery behavior",
+				acceptance_criteria: ["The committed update remains recoverable"],
+				plan_steps: [
+					{
+						text: "Verify the update harness",
+						expectedOutput: "Harness state records the update",
+						criterionIds: ["T1-AC1"],
+						evidenceRequired: true,
+						allowedActions: ["task_update"],
+					},
+				],
+			},
+			ctx,
+		);
+		expect(created.isError, created.content[0]?.text).not.toBe(true);
+
+		failWidget = true;
+		const result = await execute(
+			update,
+			{
+				task_id: "T1",
+				status: "blocked",
+				note: "pause",
+				blocker: {
+					reason: "Waiting for an external dependency",
+					blockedBy: "external",
+					neededToUnblock: "Dependency becomes available",
+				},
+			},
+			ctx,
+		);
+
+		expect(result.isError, result.content[0]?.text).not.toBe(true);
+		expect(result.content[0]?.text).toContain("Updated task T1");
+		expect(result.content[0]?.text).toContain(
+			"mutation persisted but task UI refresh failed: widget failed",
+		);
+		expect(result.content[0]?.text).toContain(
+			"Do not retry the committed mutation",
+		);
+		expect(result.details).toMatchObject({
+			taskId: "T1",
+			status: "blocked",
+			mode: "blocked",
+			recommendedTool: "task_update",
+		});
+		expect(store.getState().activeTaskId).toBe("T1");
+		expect(entries).toHaveLength(2);
+
+		const replayed = createTaskRuntimeStore();
+		replayed.replay(ctx.sessionManager.getBranch());
+		expect(replayed.getState().tasks.T1?.status).toBe("blocked");
+	});
+
 	it("records a new failed occurrence after an identical failure was superseded", async () => {
 		vi.useFakeTimers();
 		try {
@@ -1345,11 +1414,13 @@ describe("registered task tools", () => {
 		);
 		expect(blocked.isError).not.toBe(true);
 		expect(store.getState().tasks.T1?.status).toBe("blocked");
-		expect(store.getState().activeTaskId).toBeUndefined();
+		expect(store.getState().activeTaskId).toBe("T1");
 		const afterBlock = await execute(resume, {}, ctx);
 		expect(afterBlock.details).toMatchObject({
-			mode: "planning",
-			recommendedTool: "task_plan",
+			taskId: "T1",
+			status: "blocked",
+			mode: "blocked",
+			recommendedTool: "task_update",
 		});
 	});
 

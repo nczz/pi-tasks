@@ -6,6 +6,7 @@
 - Made task-event and compaction-snapshot IDs collision-resistant when distinct writes share the same millisecond.
 - Kept a new failed evidence occurrence after a prior identical failure was superseded, while preserving idempotency for unresolved retries.
 - Rejected structurally invalid task snapshots atomically so replay preserves earlier valid state and reports later malformed entries without crashing.
+- Reported committed mutations as successful when post-commit tool activation or UI refresh fails, and kept blocked tasks selected with actionable recovery guidance.
 
 ## [0.3.2] - 2026-12-18
 

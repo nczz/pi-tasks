@@ -1382,7 +1382,10 @@ function applyStatusChange(
 				existing.status = "pending";
 		}
 		state.activeTaskId = task.id;
-	} else if (state.activeTaskId === task.id) {
+	} else if (
+		TERMINAL_STATUSES.includes(status) &&
+		state.activeTaskId === task.id
+	) {
 		delete state.activeTaskId;
 	}
 	task.status = status;

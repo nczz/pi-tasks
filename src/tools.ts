@@ -1278,26 +1278,45 @@ async function appendAndReport(
 	onPersisted?: () => Promise<void> | void,
 	usage?: ModelUsage,
 ): Promise<ToolResult> {
+	let state: TaskState;
 	try {
-		const state = store.append(event, (customType, data) => {
+		state = store.append(event, (customType, data) => {
 			pi.appendEntry(customType, data);
 		});
-		await onPersisted?.();
-		updateTaskUi(pi, ctx, state, "task_mutation");
-		const warning =
-			event.type === "task.completed" && event.forceWithReason
-				? `\nWarning: forced completion: ${event.forceWithReason}`
-				: "";
-		return {
-			...textResult(
-				`${success}${warning}\n\n${formatTaskResume(state)}`,
-				buildTaskResume(state),
-			),
-			...(usage ? { usage } : {}),
-		};
 	} catch (error) {
 		return rejectedMutationResult(error, store.getState(), event, usage);
 	}
+
+	const postCommitWarnings: string[] = [];
+	try {
+		await onPersisted?.();
+	} catch (error) {
+		postCommitWarnings.push(`task tool activation failed: ${errorText(error)}`);
+	}
+	try {
+		updateTaskUi(pi, ctx, state, "task_mutation");
+	} catch (error) {
+		postCommitWarnings.push(`task UI refresh failed: ${errorText(error)}`);
+	}
+	const warnings = [
+		...(event.type === "task.completed" && event.forceWithReason
+			? [`forced completion: ${event.forceWithReason}`]
+			: []),
+		...postCommitWarnings.map(
+			(warning) =>
+				`mutation persisted but ${warning}. Do not retry the committed mutation`,
+		),
+	];
+	const warningText = warnings
+		.map((warning) => `Warning: ${warning}`)
+		.join("\n");
+	return {
+		...textResult(
+			`${success}${warningText ? `\n${warningText}` : ""}\n\n${formatTaskResume(state)}`,
+			buildTaskResume(state),
+		),
+		...(usage ? { usage } : {}),
+	};
 }
 
 function buildRejectionRecovery(
