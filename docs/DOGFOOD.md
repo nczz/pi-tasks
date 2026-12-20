@@ -1297,3 +1297,27 @@ Current Pi live-model gate:
 - Task creation persisted version 2 `pi_chat` semantic provenance, same-session resume updated `T1` to 50%, and `task_list` returned the persisted state.
 - Interactive `/tasks` rendered `T1` at 50%, and `/quit` exited with code 0.
 - A real Pi fork restored `T1` at 50% and returned it through `task_list`.
+
+## 0.3.3 Ledger and Recovery Dogfood (2026-12-20)
+
+Hosts and model:
+
+- Pi `1.10.0` with `openai-codex/gpt-5.6-sol`.
+- Oh My Pi `19.3.0` with `openai-codex/gpt-5.6-sol`.
+
+Real source-extension checks:
+
+- Pi persisted a version 2 `task.created` event with `pi_chat` provenance and a UUID-suffixed event ID, then blocked `T1` and retained it as the selected task with `task_update` recovery.
+- OMP persisted the corresponding task with `omp_ephemeral` provenance, blocked `T1`, and restored the same task, blocker, and `task_update` recommendation on a new process resume.
+- Pi same-session resume and fork replay both restored blocked `T1`. OMP process resume restored blocked `T1`.
+- Interactive `/tasks doctor` reported `READY via Pi chat` in Pi and `READY via OMP ephemeral` in OMP without inference. `/tasks doctor live` passed through Pi chat in 7,345 ms with 967 tokens and through OMP ephemeral in 5,185 ms; both reported unchanged task state.
+- Interactive `/tasks` rendered the blocked task and blocker on both hosts. `/quit` exited with code 0 on both hosts.
+- An initial OMP prompt explicitly submitted `evidenceRequired=false` and correctly failed closed. The corrected contract with `evidenceRequired=true` completed the lifecycle.
+
+Contract hardening checks:
+
+- The fixed English and Traditional Chinese weak-model prompts accepted ordinary action words, rejected structurally valid future-expectation evidence with `missing_observation` / `hedged_claim`, accepted concrete observed evidence, and returned one `task_next` action.
+- A deliberately vague initial contract step failed semantic assessment. The corrected concrete step then verified ordered-step rejection before evidence, decision `D1` rendering, unresolved duplicate evidence reuse as `E1`, and linked failed-evidence lineage.
+- Focused automated regressions cover same-millisecond event IDs, `FAIL → PASS supersedes → identical FAIL`, malformed snapshot recovery, and post-append widget failure.
+- The packed `pi-tasks@0.3.3` extension loaded from the release-check clean consumer install, created active `T1` through native Pi chat assessment, and returned it through `task_list`.
+- The automated release gate passed 119 unit tests, 7 native extension tests against Pi SDK 1.10.0, both import smokes, package dry-run, clean tarball install/import, and the dependency audit.

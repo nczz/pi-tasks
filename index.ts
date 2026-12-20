@@ -1,5 +1,5 @@
-import { createEventId } from "./src/ids.ts";
 import { registerTaskCommands } from "./src/commands.ts";
+import { createEventId } from "./src/ids.ts";
 import type { TaskEvent } from "./src/model.ts";
 import type { ExtensionAPI, ExtensionContext } from "./src/pi-types.ts";
 import { buildTaskResume } from "./src/render.ts";

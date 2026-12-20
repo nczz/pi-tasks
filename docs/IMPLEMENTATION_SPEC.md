@@ -989,7 +989,7 @@ The goal can be marked complete only when:
 
 ## 20. Current Implementation Status
 
-As of 2026-12-18, the repo contains the implemented product for:
+As of 2026-12-20, the repo contains the implemented product for:
 
 - typed version 1/2 model and event contracts in `src/model.ts`,
 - pure, model-free reducer replay and transition validation in `src/reducer.ts`,
@@ -1011,6 +1011,11 @@ As of 2026-12-18, the repo contains the implemented product for:
 - branch custom-entry replay in `src/store.ts`,
 - deterministic target-branch replay, task-tool reconciliation, and UI restoration on OMP `session_switch`,
 - awaited asynchronous task-tool activation with synchronous legacy-host compatibility,
+- collision-resistant event and compaction-snapshot IDs without unsafe deduplication of legacy timestamp-derived IDs,
+- lifecycle-aware evidence reuse that retains a regression after an earlier identical failure was superseded,
+- structural snapshot validation with atomic rejection and prior-state preservation,
+- post-commit warning handling for task-tool activation and UI refresh failures,
+- blocked/review task selection that preserves actionable resume guidance until a terminal transition,
 - tool registration in `src/tools.ts`,
 - token-efficient tool result rendering that returns compact resume guidance by default,
 - `/tasks` command registration in `src/commands.ts`, with compact default output, explicit `/tasks detail` expansion, and semantic `doctor` modes,
@@ -1039,10 +1044,14 @@ Verified with real Pi and Oh My Pi dogfood:
 - focused OMP 18.14.1 and 19.7.1 checks created and updated tasks with dynamically activated extension tools;
 - OMP 19.7.1 replayed the exact target branch on an explicit session switch and cleared task state on `/new`;
 - the 0.3.2 automated release gate covered 114 unit tests, 7 native Pi SDK 1.10.0 tests, both import smokes, package dry-run, clean tarball install/import, and dependency audit.
+- Pi 1.10.0 and OMP 19.3.0 created version 2 tasks through Pi chat and OMP ephemeral semantic assessment, persisted blocked tasks, restored `task_update` guidance on resume, and rendered blockers through `/tasks`;
+- Pi 1.10.0 fork replay restored the blocked task; Pi and OMP static/live semantic doctors passed with unchanged task state and both hosts exited cleanly through `/quit`;
+- fixed English and Traditional Chinese prompts passed future-expectation rejection and concrete-evidence acceptance; focused source dogfood also covered ordered-step misuse, unresolved duplicate evidence reuse, decision rendering, and evidence lineage;
+- the 0.3.3 automated release gate covers typecheck, Biome, unit/native tests, source/dist imports, package dry-run, clean tarball install/import, and dependency audit.
 
 Remaining runtime coverage:
 
-- none known for the 0.3.2 release scope.
+- none known for the 0.3.3 release scope.
 
 ## 21. Documentation Completeness Assessment
 
