@@ -26,7 +26,11 @@ import type {
 	ToolDefinition,
 	ToolResult,
 } from "./pi-types.ts";
-import { reduceTaskState, TaskTransitionError } from "./reducer.ts";
+import {
+	findDuplicateEvidence,
+	reduceTaskState,
+	TaskTransitionError,
+} from "./reducer.ts";
 import {
 	buildTaskResume,
 	formatTaskFocus,
@@ -1514,19 +1518,15 @@ function findDuplicateEvidenceForParams(
 	params: TaskEvidenceParams,
 ): TaskEvidence | undefined {
 	if (!task) return undefined;
-	const passed = parsePassed(params.passed);
-	const references = params.references ?? [];
-	return task.evidence.find(
-		(evidence) =>
-			evidence.type === params.type &&
-			evidence.level === params.level &&
-			evidence.passed === passed &&
-			evidence.summary.trim() === params.summary.trim() &&
-			normalizedReferences(evidence.references) ===
-				normalizedReferences(references) &&
-			normalizedReferences(evidence.supersedes ?? []) ===
-				normalizedReferences(params.supersedes ?? []),
-	);
+	return findDuplicateEvidence(task, {
+		type: params.type,
+		level: params.level,
+		passed: parsePassed(params.passed),
+		summary: params.summary,
+		references: params.references ?? [],
+		quality: params.quality,
+		...(params.supersedes ? { supersedes: params.supersedes } : {}),
+	});
 }
 
 function criteriaAlreadyLinked(
@@ -1547,14 +1547,6 @@ function criteriaAlreadyLinked(
 			?.evidenceIds.includes(evidence.id),
 	);
 	return criteriaLinked && stepsLinked;
-}
-
-function normalizedReferences(references: string[]): string {
-	return [
-		...new Set(references.map((reference) => reference.trim()).filter(Boolean)),
-	]
-		.sort()
-		.join("\n");
 }
 
 function filterStateByStatus(state: TaskState, status: TaskStatus): TaskState {

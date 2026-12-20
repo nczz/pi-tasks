@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
 	MAX_EVIDENCE_OBSERVED_OUTPUT_LENGTH,
 	MAX_EVIDENCE_REFERENCE_LENGTH,
@@ -11,6 +11,7 @@ import type {
 	ExtensionContext,
 	ToolDefinition,
 } from "../../src/pi-types.ts";
+import { hasBlockingFailedEvidence } from "../../src/reducer.ts";
 import { createTaskRuntimeStore } from "../../src/store.ts";
 import { registerTaskTools } from "../../src/tools.ts";
 import { fakeSemanticRuntime } from "./semantic-fixture.ts";
@@ -870,6 +871,79 @@ describe("registered task tools", () => {
 		const replayed = createTaskRuntimeStore();
 		replayed.replay(ctx.sessionManager.getBranch());
 		expect(replayed.getState().tasks.T1?.status).toBe("done");
+	});
+
+	it("records a new failed occurrence after an identical failure was superseded", async () => {
+		vi.useFakeTimers();
+		try {
+			const { tools, ctx, store } = createHarness();
+			const plan = requireTool(tools, "task_plan");
+			const evidence = requireTool(tools, "task_evidence");
+			await execute(
+				plan,
+				{
+					title: "Regression evidence",
+					objective: "Preserve a failed rerun after a prior recovery",
+					acceptance_criteria: ["The latest gate result remains authoritative"],
+					plan_steps: [
+						{
+							text: "Record the gate result",
+							expectedOutput: "The gate occurrence is retained",
+							evidenceRequired: true,
+							allowedActions: ["task_evidence"],
+						},
+					],
+				},
+				ctx,
+			);
+			const failedParams = {
+				task_id: "T1",
+				type: "review",
+				level: "release_grade_e2e",
+				summary: "techlead gate failed",
+				passed: "false",
+				references: ["techlead gate"],
+				criterion_ids: ["T1-AC1"],
+				step_ids: ["T1-S1"],
+				quality: {
+					source: "techlead gate",
+					reproducible: true,
+					verifier: "user",
+					command: "run techlead gate",
+					artifactRefs: ["techlead gate"],
+					observedOutput: "techlead gate failed",
+				},
+			};
+
+			vi.setSystemTime("2026-06-18T00:00:01.000Z");
+			await execute(evidence, failedParams, ctx);
+			vi.setSystemTime("2026-06-18T00:00:02.000Z");
+			await execute(
+				evidence,
+				{
+					...failedParams,
+					summary: "techlead gate passed",
+					passed: "true",
+					supersedes: ["E1"],
+					quality: {
+						...failedParams.quality,
+						observedOutput: "techlead gate passed",
+					},
+				},
+				ctx,
+			);
+			vi.setSystemTime("2026-06-18T00:00:03.000Z");
+			const regression = await execute(evidence, failedParams, ctx);
+			const task = store.getState().tasks.T1;
+
+			expect(regression.content[0]?.text).toContain("Recorded evidence E3");
+			expect(task.evidence.map((item) => item.id)).toEqual(["E1", "E2", "E3"]);
+			expect(hasBlockingFailedEvidence(task, "E3", { stepId: "T1-S1" })).toBe(
+				true,
+			);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("decomposes a coarse step before execution", async () => {

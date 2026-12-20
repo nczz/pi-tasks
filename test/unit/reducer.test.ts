@@ -5,6 +5,8 @@ import {
 	type TaskState,
 } from "../../src/model.ts";
 import {
+	findDuplicateEvidence,
+	hasBlockingFailedEvidence,
 	reduceTaskState,
 	replayTaskEvents,
 	TaskTransitionError,
@@ -965,6 +967,43 @@ describe("task reducer", () => {
 			"E1",
 			"E2",
 		]);
+	});
+
+	it("retains an identical failed rerun after the prior failure was superseded", () => {
+		const state = apply([
+			created(),
+			gateEvidence({
+				id: "E1",
+				eventId: "T1-evidence-failed",
+				passed: false,
+				createdAt: "2026-06-18T00:00:01.000Z",
+			}),
+			gateEvidence({
+				id: "E2",
+				eventId: "T1-evidence-passed",
+				passed: true,
+				createdAt: "2026-06-18T00:00:02.000Z",
+				supersedes: ["E1"],
+			}),
+			gateEvidence({
+				id: "E3",
+				eventId: "T1-evidence-regressed",
+				passed: false,
+				createdAt: "2026-06-18T00:00:03.000Z",
+			}),
+		]);
+		const task = state.tasks.T1;
+
+		expect(task.evidence.map((item) => item.id)).toEqual(["E1", "E2", "E3"]);
+		expect(hasBlockingFailedEvidence(task, "E1", { stepId: "T1-S1" })).toBe(
+			false,
+		);
+		expect(hasBlockingFailedEvidence(task, "E3", { stepId: "T1-S1" })).toBe(
+			true,
+		);
+		expect(findDuplicateEvidence(task, task.evidence[2])).toBe(
+			task.evidence[2],
+		);
 	});
 
 	it("keeps failed evidence blocking until explicitly superseded", () => {

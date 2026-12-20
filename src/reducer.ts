@@ -1269,12 +1269,20 @@ export function hasBlockingFailedEvidence(
 ): boolean {
 	const evidence = requireEvidence(task, evidenceId);
 	if (evidence.passed !== false) return false;
-	return !task.evidence.some(
+	return !hasLaterSupersedingPass(task, evidence, scope);
+}
+
+function hasLaterSupersedingPass(
+	task: Task,
+	evidence: TaskEvidence,
+	scope?: { criterionId?: string; stepId?: string },
+): boolean {
+	return task.evidence.some(
 		(candidate) =>
 			candidate.passed === true &&
-			(candidate.supersedes ?? []).includes(evidenceId) &&
+			(candidate.supersedes ?? []).includes(evidence.id) &&
 			Date.parse(candidate.createdAt) > Date.parse(evidence.createdAt) &&
-			isEvidenceLinkedToScope(task, candidate.id, scope),
+			(!scope || isEvidenceLinkedToScope(task, candidate.id, scope)),
 	);
 }
 
@@ -1670,12 +1678,22 @@ function isEvidenceSemanticDecision(
 	);
 }
 
-function findDuplicateEvidence(
+export function findDuplicateEvidence(
 	task: Task,
-	evidence: TaskEvidence,
+	evidence: Pick<
+		TaskEvidence,
+		| "type"
+		| "level"
+		| "passed"
+		| "summary"
+		| "references"
+		| "quality"
+		| "supersedes"
+	>,
 ): TaskEvidence | undefined {
 	return task.evidence.find(
 		(existing) =>
+			!hasLaterSupersedingPass(task, existing) &&
 			existing.type === evidence.type &&
 			existing.level === evidence.level &&
 			existing.passed === evidence.passed &&
@@ -1683,7 +1701,24 @@ function findDuplicateEvidence(
 			normalizedReferences(existing.references) ===
 				normalizedReferences(evidence.references) &&
 			normalizedReferences(existing.supersedes ?? []) ===
-				normalizedReferences(evidence.supersedes ?? []),
+				normalizedReferences(evidence.supersedes ?? []) &&
+			sameEvidenceQuality(existing.quality, evidence.quality),
+	);
+}
+
+function sameEvidenceQuality(
+	existing: EvidenceQuality,
+	candidate: EvidenceQuality,
+): boolean {
+	return (
+		existing.source.trim() === candidate.source.trim() &&
+		existing.reproducible === candidate.reproducible &&
+		existing.verifier === candidate.verifier &&
+		(existing.command?.trim() ?? "") === (candidate.command?.trim() ?? "") &&
+		(existing.observedOutput?.trim() ?? "") ===
+			(candidate.observedOutput?.trim() ?? "") &&
+		normalizedReferences(existing.artifactRefs) ===
+			normalizedReferences(candidate.artifactRefs)
 	);
 }
 

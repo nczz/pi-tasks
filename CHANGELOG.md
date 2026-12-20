@@ -4,6 +4,7 @@
 
 ### Fixed
 - Made task-event and compaction-snapshot IDs collision-resistant when distinct writes share the same millisecond.
+- Kept a new failed evidence occurrence after a prior identical failure was superseded, while preserving idempotency for unresolved retries.
 
 ## [0.3.2] - 2026-12-18
 
