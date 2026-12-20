@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 export interface IdGenerator {
 	next(prefix: string): string;
 }
@@ -18,5 +20,5 @@ export function createEventId(
 	type: string,
 ): string {
 	const safeType = type.replace(/[^a-z0-9]+/gi, "-").replace(/^-|-$/g, "");
-	return `${taskId}-${safeType}-${createdAt}`;
+	return `${taskId}-${safeType}-${createdAt}-${randomUUID()}`;
 }

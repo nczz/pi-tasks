@@ -1,3 +1,4 @@
+import { createEventId } from "./src/ids.ts";
 import { registerTaskCommands } from "./src/commands.ts";
 import type { TaskEvent } from "./src/model.ts";
 import type { ExtensionAPI, ExtensionContext } from "./src/pi-types.ts";
@@ -52,7 +53,11 @@ export default function (pi: ExtensionAPI) {
 			const createdAt = new Date().toISOString();
 			const event: TaskEvent = {
 				version: 2,
-				id: `snapshot-${createdAt}`,
+				id: createEventId(
+					state.activeTaskId ?? "snapshot",
+					createdAt,
+					"task.snapshot",
+				),
 				type: "task.snapshot",
 				taskId: state.activeTaskId ?? "snapshot",
 				createdAt,
