@@ -28,6 +28,7 @@ import {
 	MIN_SEMANTIC_CONFIDENCE,
 	type PlanAssessmentInput,
 } from "./semantic-assessment.ts";
+import { snapshotStateIssue } from "./snapshot-validation.ts";
 
 const TERMINAL_STATUSES: TaskStatus[] = ["done", "cancelled"];
 const SEMANTIC_ASSESSMENT_STRATEGIES = new Set([
@@ -571,6 +572,8 @@ function cancelTask(
 function applySnapshot(
 	event: Extract<TaskEvent, { type: "task.snapshot" }>,
 ): TaskState {
+	const issue = snapshotStateIssue(event.state);
+	if (issue) throw new TaskTransitionError(`Invalid task snapshot: ${issue}`);
 	const state = cloneState({ ...event.state, events: [] });
 	state.lastUpdatedAt = event.createdAt;
 	return state;

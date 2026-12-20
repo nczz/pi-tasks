@@ -167,6 +167,46 @@ describe("store replay and render helpers", () => {
 		expect(result.malformedEvents[0]).toContain("bad");
 	});
 
+	it("rejects malformed snapshots without losing valid replay state", () => {
+		const result = replayBranchEntries([
+			{
+				type: "custom",
+				customType: TASK_EVENT_CUSTOM_TYPE,
+				id: "good",
+				data: createEvent,
+			},
+			{
+				type: "custom",
+				customType: TASK_EVENT_CUSTOM_TYPE,
+				id: "bad-snapshot",
+				data: {
+					version: 1,
+					id: "snapshot-1",
+					type: "task.snapshot",
+					taskId: "T1",
+					createdAt: "2026-06-18T00:01:00.000Z",
+					source: "system",
+					state: { tasks: {} },
+				},
+			},
+			{
+				type: "custom",
+				customType: TASK_EVENT_CUSTOM_TYPE,
+				id: "bad-entry",
+				data: {},
+			},
+		]);
+
+		expect(result.state.activeTaskId).toBe("T1");
+		expect(result.state.tasks.T1?.title).toBe(createEvent.title);
+		expect(result.malformedEvents).toHaveLength(2);
+		expect(result.malformedEvents[0]).toContain(
+			"Invalid task snapshot: state.warnings must be a string array",
+		);
+		expect(result.malformedEvents[1]).toContain("bad-entry");
+		expect(result.state.warnings).toEqual(result.malformedEvents);
+	});
+
 	it("replays only the provided session branch", () => {
 		const branchAUpdate: TaskEvent = {
 			version: 1,
