@@ -10,6 +10,7 @@ import {
 	formatWidgetLines,
 } from "../../src/render.ts";
 import { replayBranchEntries, snapshotState } from "../../src/store.ts";
+import { planAssessment } from "./semantic-fixture.ts";
 
 const createEvent: TaskEvent = {
 	version: 1,
@@ -206,6 +207,74 @@ describe("store replay and render helpers", () => {
 		expect(result.malformedEvents[1]).toContain("bad-entry");
 		expect(result.state.warnings).toEqual(result.malformedEvents);
 	});
+
+	const semanticAssessment = planAssessment({
+		...createEvent,
+		steps: createEvent.planSteps ?? [],
+	});
+	const { provenance } = semanticAssessment;
+	it.each([
+		["absent", undefined, true],
+		["valid", { provenance }, true],
+		["null", null, false],
+		["array", [], false],
+		["missing provenance", {}, false],
+		[
+			"invalid provenance",
+			{ provenance: { ...provenance, inputHash: "bad" } },
+			false,
+		],
+	] as const)(
+		"validates %s step recheck metadata before replacing snapshot state",
+		(_kind, recheck, valid) => {
+			const before = replayBranchEntries([
+				{
+					type: "custom",
+					customType: TASK_EVENT_CUSTOM_TYPE,
+					data: { ...createEvent, version: 2, semanticAssessment },
+				},
+			]);
+			expect(before.malformedEvents).toEqual([]);
+			const state = structuredClone(snapshotState(before.state));
+			const assessment = state.tasks.T1?.planSteps[0]?.semanticAssessment;
+			if (!assessment) throw new Error("Missing step assessment");
+			if (recheck !== undefined) Object.assign(assessment, { recheck });
+			const result = replayBranchEntries([
+				{
+					type: "custom",
+					customType: TASK_EVENT_CUSTOM_TYPE,
+					data: coarseEvent,
+				},
+				{
+					type: "custom",
+					customType: TASK_EVENT_CUSTOM_TYPE,
+					data: {
+						version: 1,
+						id: "snapshot-1",
+						type: "task.snapshot",
+						taskId: "T1",
+						createdAt: "2026-06-18T00:01:00.000Z",
+						source: "system",
+						state,
+					},
+				},
+			]);
+			if (valid) {
+				expect(result.malformedEvents).toEqual([]);
+				expect(result.state.activeTaskId).toBe("T1");
+				expect(result.state.tasks.T1?.planSteps[0]?.semanticAssessment).toEqual(
+					assessment,
+				);
+			} else {
+				expect(result.malformedEvents).toHaveLength(1);
+				expect(result.malformedEvents[0]).toMatch(
+					/Invalid task snapshot: .*recheck/,
+				);
+				expect(result.state.activeTaskId).toBe("T2");
+				expect(result.state.tasks.T1).toBeUndefined();
+			}
+		},
+	);
 
 	it("replays only the provided session branch", () => {
 		const branchAUpdate: TaskEvent = {

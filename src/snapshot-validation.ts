@@ -1,3 +1,4 @@
+import { semanticProvenanceProblem } from "./semantic-assessment.ts";
 import { isObjectRecord } from "./type-guards.ts";
 
 const TASK_STATUSES = {
@@ -367,11 +368,18 @@ function stepIssue(
 			return `${taskLabel} step ${value.id}.${field} must be a string`;
 		}
 	}
-	if (
-		value.semanticAssessment !== undefined &&
-		!isObjectRecord(value.semanticAssessment)
-	) {
-		return `${taskLabel} step ${value.id}.semanticAssessment must be an object`;
+	if (value.semanticAssessment !== undefined) {
+		const label = `${taskLabel} step ${value.id}.semanticAssessment`;
+		if (!isObjectRecord(value.semanticAssessment)) {
+			return `${label} must be an object`;
+		}
+		const { recheck } = value.semanticAssessment;
+		if (recheck !== undefined) {
+			if (!isObjectRecord(recheck)) return `${label}.recheck must be an object`;
+			if (semanticProvenanceProblem(recheck.provenance)) {
+				return `${label}.recheck.provenance is invalid`;
+			}
+		}
 	}
 	const granularityIssue = granularityCheckIssue(
 		value.granularityCheck,
