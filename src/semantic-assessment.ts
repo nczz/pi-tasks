@@ -123,6 +123,73 @@ export async function assessPlanSemantics(
 	signal?: AbortSignal,
 ): Promise<AssessmentRun<PlanSemanticAssessment>> {
 	assertNotAborted(signal ?? ctx.signal);
+	const initial = await assessPlanSemanticsOnce(ctx, input, signal);
+	const recheckIndices = initial.assessment.steps
+		.filter(isLowConfidenceOnlyRejection)
+		.map((step) => step.index);
+	if (recheckIndices.length === 0) return initial;
+
+	const requestSignal = signal ?? ctx.signal;
+	let usage = initial.usage;
+	const steps = [...initial.assessment.steps];
+	for (const index of recheckIndices) {
+		assertNotAborted(requestSignal, usage);
+		const sourceStep = input.steps[index];
+		if (!sourceStep) continue;
+		const isolatedInput: PlanAssessmentInput = {
+			...(input.title !== undefined ? { title: input.title } : {}),
+			objective: input.objective,
+			acceptanceCriteria: input.acceptanceCriteria,
+			steps: [sourceStep],
+		};
+		let recheck: AssessmentRun<PlanSemanticAssessment>;
+		try {
+			recheck = await assessPlanSemanticsOnce(ctx, isolatedInput, signal);
+		} catch (error) {
+			if (!(error instanceof SemanticAssessmentError)) throw error;
+			usage = mergeUsage(usage, error.usage);
+			if (error.code === "aborted") {
+				throw new SemanticAssessmentError("aborted", error.message, usage);
+			}
+			// A failed optional recheck leaves the original fail-closed rejection intact.
+			continue;
+		}
+		usage = mergeUsage(usage, recheck.usage);
+		assertNotAborted(requestSignal, usage);
+		const recheckedStep = recheck.assessment.steps[0];
+		if (!recheckedStep) {
+			throw new Error("Isolated semantic recheck returned no step assessment");
+		}
+		steps[index] = {
+			...recheckedStep,
+			index,
+			inputHash: hashStepSemanticInput(sourceStep),
+			recheck: { provenance: recheck.assessment.provenance },
+		};
+	}
+	return {
+		assessment: { ...initial.assessment, steps },
+		...(usage ? { usage } : {}),
+	};
+}
+
+function isLowConfidenceOnlyRejection(step: StepSemanticAssessment): boolean {
+	return (
+		step.decision === "rejected" &&
+		step.confidence < MIN_SEMANTIC_CONFIDENCE &&
+		step.specific.value &&
+		step.actionCount.value !== "unclear" &&
+		step.outputCount.value !== "unclear" &&
+		step.verificationCount.value !== "unclear"
+	);
+}
+
+async function assessPlanSemanticsOnce(
+	ctx: ExtensionContext,
+	input: PlanAssessmentInput,
+	signal?: AbortSignal,
+): Promise<AssessmentRun<PlanSemanticAssessment>> {
+	assertNotAborted(signal ?? ctx.signal);
 	const requestSignal = signal ?? ctx.signal;
 	const failures: string[] = [];
 	let accumulatedUsage: ModelUsage | undefined;
@@ -721,27 +788,6 @@ function finalizeStepAssessment(
 		}
 	}
 	const confidence = Math.min(...judgments.map((item) => item.confidence));
-	const issues: string[] = [];
-	if (!raw.specific.value)
-		issues.push("step description is not specific enough");
-	if (raw.actionCount.value === "multiple")
-		issues.push("step contains multiple independent actions");
-	if (raw.actionCount.value === "unclear")
-		issues.push("independent action count is unclear");
-	if (raw.outputCount.value === "multiple")
-		issues.push("step contains multiple independently observable outputs");
-	if (raw.outputCount.value === "unclear")
-		issues.push("observable output count is unclear");
-	if (raw.verificationCount.value === "multiple")
-		issues.push("step requires multiple independent verification methods");
-	if (raw.verificationCount.value === "unclear")
-		issues.push("verification method count is unclear");
-	if (raw.hiddenSubtasks.value) issues.push("step contains hidden subtasks");
-	if (confidence < MIN_SEMANTIC_CONFIDENCE) {
-		issues.push(
-			`semantic assessment confidence ${confidence.toFixed(2)} is below ${MIN_SEMANTIC_CONFIDENCE.toFixed(2)}`,
-		);
-	}
 	const rejected =
 		!raw.specific.value ||
 		confidence < MIN_SEMANTIC_CONFIDENCE ||
@@ -753,7 +799,7 @@ function finalizeStepAssessment(
 		raw.outputCount.value === "one" &&
 		raw.verificationCount.value === "one" &&
 		!raw.hiddenSubtasks.value;
-	return {
+	const assessment: StepSemanticAssessment = {
 		index,
 		inputHash: hashStepSemanticInput(step),
 		decision: rejected ? "rejected" : atomic ? "atomic" : "needs_breakdown",
@@ -763,8 +809,71 @@ function finalizeStepAssessment(
 		verificationCount: raw.verificationCount,
 		hiddenSubtasks: raw.hiddenSubtasks,
 		confidence,
-		issues,
+		issues: [],
 	};
+	assessment.issues = planStepSemanticIssues(assessment);
+	return assessment;
+}
+
+export function planStepSemanticIssues(
+	assessment: Pick<
+		StepSemanticAssessment,
+		| "specific"
+		| "actionCount"
+		| "outputCount"
+		| "verificationCount"
+		| "hiddenSubtasks"
+		| "confidence"
+	>,
+): string[] {
+	const issues: string[] = [];
+	if (!assessment.specific.value)
+		issues.push("step description is not specific enough");
+	if (assessment.actionCount.value === "multiple")
+		issues.push("step contains multiple independent actions");
+	if (assessment.actionCount.value === "unclear")
+		issues.push("independent action count is unclear");
+	if (assessment.outputCount.value === "multiple")
+		issues.push("step contains multiple independently observable outputs");
+	if (assessment.outputCount.value === "unclear")
+		issues.push("observable output count is unclear");
+	if (assessment.verificationCount.value === "multiple")
+		issues.push("step requires multiple independent verification methods");
+	if (assessment.verificationCount.value === "unclear")
+		issues.push("verification method count is unclear");
+	if (assessment.hiddenSubtasks.value)
+		issues.push("step contains hidden subtasks");
+	if (assessment.confidence < MIN_SEMANTIC_CONFIDENCE) {
+		issues.push(
+			`semantic assessment confidence ${assessment.confidence.toFixed(2)} is below ${MIN_SEMANTIC_CONFIDENCE.toFixed(2)}; judgments: ${formatStepJudgmentDiagnostics(assessment)}`,
+		);
+	}
+	return issues;
+}
+
+export function formatStepJudgmentDiagnostics(
+	assessment: Pick<
+		StepSemanticAssessment,
+		| "specific"
+		| "actionCount"
+		| "outputCount"
+		| "verificationCount"
+		| "hiddenSubtasks"
+	>,
+): string {
+	const judgments = [
+		["specific", assessment.specific],
+		["actionCount", assessment.actionCount],
+		["outputCount", assessment.outputCount],
+		["verificationCount", assessment.verificationCount],
+		["hiddenSubtasks", assessment.hiddenSubtasks],
+	] as const;
+	return judgments
+		.map(
+			([name, judgment]) =>
+				`${name}=${String(judgment.value)} (${judgment.confidence.toFixed(2)})`,
+		)
+		.join(", ");
 }
 
 function buildEvidenceAssessment(

@@ -72,6 +72,10 @@ export interface SemanticChoiceJudgment<
 
 export type PlanSemanticDecision = "atomic" | "needs_breakdown" | "rejected";
 
+export interface SemanticStepRecheck {
+	provenance: SemanticAssessmentProvenance;
+}
+
 export interface StepSemanticAssessment {
 	index: number;
 	inputHash: string;
@@ -83,6 +87,7 @@ export interface StepSemanticAssessment {
 	hiddenSubtasks: SemanticBooleanJudgment;
 	confidence: number;
 	issues: string[];
+	recheck?: SemanticStepRecheck;
 }
 
 export interface PlanSemanticAssessment {

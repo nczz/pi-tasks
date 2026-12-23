@@ -196,6 +196,13 @@ branch navigation, rendering, and completion remain deterministic and never
 re-run inference. Existing version 1 sessions continue to replay as legacy
 history.
 
+A plan step rejected solely because the minimum of its five judgment
+confidences is below 0.70 gets one isolated re-assessment of that step alone.
+The 0.70 threshold is unchanged, substantive rejections are not retried, and a
+still-low second assessment fails closed. Semantic rejection diagnostics list
+all five judgment values with confidences. Recheck provenance is optional, so
+older version 2 histories replay unchanged.
+
 Semantic calls consume model tokens and can add latency. Pi classifier/chat calls
 send only the assessment payload. Oh My Pi ephemeral turns may include the
 current conversation snapshot according to the host's side-turn contract; use
@@ -240,7 +247,7 @@ still include the current conversation snapshot under its side-turn contract.
 - `task_update.scope` requires `activity`; `scope_change` and `off_plan` also require `scope_reason`. Missing fields return a targeted `task_update` recovery using the public snake_case parameter names.
 - Empty or omitted `criterionIds` on new and decomposed steps auto-link the available task criteria; non-empty arrays must contain known generated IDs.
 - Plan and decomposition quality is assessed from meaning in the source language through the native Pi/OMP model boundary. Caller-supplied `granularityCheck` fields are not accepted, and `allowedActions` is optional.
-- Assessment failures are fail-closed and retryable. Rejected calls persist nothing, consume no task/evidence IDs, and never fall back to keyword regexes.
+- Assessment failures are fail-closed and retryable. Rejected calls persist nothing, consume no task/evidence IDs, and never fall back to keyword regexes. Recovery text prints the rejection error once under `Error:` instead of repeating it in the recovery block.
 - Event timestamps remain ordering metadata, while collision-resistant IDs distinguish writes that occur in the same millisecond. Existing version 1/2 histories replay without deduplicating legacy IDs.
 - Malformed snapshots are rejected atomically: replay keeps the last valid state and reports the skipped entry instead of replacing state with an incomplete snapshot.
 - A failed evidence occurrence is reusable only while unresolved. After a passing rerun explicitly supersedes it, an identical later failure is recorded as a new blocker. Post-commit UI or tool-activation failures return a persisted-mutation warning rather than telling the caller to retry.

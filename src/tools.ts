@@ -1244,7 +1244,6 @@ function rejectedMutationResult(
 				`- retry_with: ${recovery.retry_with}`,
 				`- minimum_params: ${JSON.stringify(recovery.minimum_params)}`,
 				`- do_not_retry_same_call: ${recovery.do_not_retry_same_call}`,
-				`- reason: ${recovery.reason}`,
 				...(recovery.retry_example
 					? [
 							"",

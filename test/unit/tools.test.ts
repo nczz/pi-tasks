@@ -7,6 +7,7 @@ import {
 	type TaskEvent,
 } from "../../src/model.ts";
 import type {
+	ClassifierAnswer,
 	ExtensionAPI,
 	ExtensionContext,
 	ToolDefinition,
@@ -14,7 +15,7 @@ import type {
 import { hasBlockingFailedEvidence } from "../../src/reducer.ts";
 import { createTaskRuntimeStore } from "../../src/store.ts";
 import { registerTaskTools } from "../../src/tools.ts";
-import { fakeSemanticRuntime } from "./semantic-fixture.ts";
+import { fakeSemanticRuntime, fakeUsage } from "./semantic-fixture.ts";
 
 interface ToolSchema {
 	type?: string;
@@ -141,6 +142,188 @@ describe("registered task tools", () => {
 		expect(evidence.description).toContain(
 			"Use task_evidence for tests, commands, reviews, files, dogfood, or explicit user acceptance.",
 		);
+	});
+
+	it("prints a rejection error once in Recovery output", async () => {
+		const { tools, ctx, entries } = createHarness();
+		const plan = requireTool(tools, "task_plan");
+		const rejected = await execute(
+			plan,
+			{
+				title: "Bad plan",
+				objective: "Reject a nonspecific plan step",
+				acceptance_criteria: ["Rejection is reported once"],
+				plan_steps: [
+					{
+						text: "Do the thing",
+						expectedOutput: "Thing is done",
+					},
+				],
+			},
+			ctx,
+		);
+		const text = rejected.content[0]?.text ?? "";
+		expect(rejected.isError).toBe(true);
+		expect(text).not.toContain("\n- reason:");
+		expect(text.match(/failed semantic assessment/g)).toHaveLength(1);
+		expect(text).toContain("specific=false (0.95)");
+		expect(text).toContain("actionCount=one (0.95)");
+		expect(text).toContain("outputCount=one (0.95)");
+		expect(text).toContain("verificationCount=one (0.95)");
+		expect(text).toContain("hiddenSubtasks=false (0.95)");
+		expect(entries).toHaveLength(0);
+	});
+
+	it("persists a rechecked low-confidence plan step with isolated provenance", async () => {
+		let calls = 0;
+		const { tools, ctx, entries, store } = createHarness({
+			semanticRuntime: {
+				model: { id: "semantic-fixture", provider: "test" },
+				modelRegistry: {
+					getAvailableOfType: async () => [
+						{
+							id: "semantic-fixture",
+							provider: "test",
+							type: "classifier" as const,
+						},
+					],
+					classify: async (_model, classifierContext) => {
+						calls += 1;
+						const answers: Record<string, ClassifierAnswer> = {};
+						for (const name of Object.keys(classifierContext.questions)) {
+							if (name.endsWith("_specific")) {
+								answers[name] = { type: "bool", probability: 0.96 };
+							} else if (name.endsWith("_hidden_subtasks")) {
+								answers[name] = { type: "bool", probability: 0.04 };
+							} else {
+								answers[name] = {
+									type: "choice",
+									choice: "one",
+									confidence: calls === 1 ? 0.55 : 0.94,
+									probabilities: {
+										one: calls === 1 ? 0.55 : 0.94,
+										multiple: 0.03,
+										unclear: 0.2,
+									},
+								};
+							}
+						}
+						return {
+							provider: "test",
+							model: "semantic-fixture",
+							answers,
+							usage: fakeUsage,
+							stopReason: "stop" as const,
+							timestamp: Date.parse("2026-10-29T00:00:00.000Z"),
+						};
+					},
+				},
+			},
+		});
+		const plan = requireTool(tools, "task_plan");
+		const result = await execute(
+			plan,
+			{
+				title: "Retry plan",
+				objective: "Persist one isolated low-confidence retry",
+				acceptance_criteria: ["Retried step is persisted"],
+				plan_steps: [
+					{
+						text: "Inspect /home/dima/dev/pi-tasks/src/model.ts",
+						expectedOutput: "One model.ts inspection",
+						allowedActions: ["read src/model.ts"],
+					},
+				],
+			},
+			ctx,
+		);
+
+		expect(result.isError).not.toBe(true);
+		expect(calls).toBe(2);
+		expect(entries).toHaveLength(1);
+		expect(entries[0]?.version).toBe(2);
+		expect(
+			store.getState().tasks.T1?.planSteps[0]?.semanticAssessment?.recheck
+				?.provenance.strategy,
+		).toBe("pi_classifier");
+	});
+
+	it("reports all five judgment diagnostics after a recheck stays low-confidence", async () => {
+		const { tools, ctx, entries } = createHarness({
+			semanticRuntime: {
+				model: { id: "semantic-fixture", provider: "test" },
+				modelRegistry: {
+					getAvailableOfType: async () => [
+						{
+							id: "semantic-fixture",
+							provider: "test",
+							type: "classifier" as const,
+						},
+					],
+					classify: async (_model, classifierContext) => {
+						const answers: Record<string, ClassifierAnswer> = {};
+						for (const name of Object.keys(classifierContext.questions)) {
+							if (name.endsWith("_specific")) {
+								answers[name] = { type: "bool", probability: 0.96 };
+							} else if (name.endsWith("_hidden_subtasks")) {
+								answers[name] = { type: "bool", probability: 0.04 };
+							} else if (name.endsWith("_output_count")) {
+								answers[name] = {
+									type: "choice",
+									choice: "one",
+									confidence: 0.55,
+									probabilities: {
+										one: 0.55,
+										multiple: 0.2,
+										unclear: 0.25,
+									},
+								};
+							} else {
+								answers[name] = {
+									type: "choice",
+									choice: "one",
+									confidence: 0.94,
+									probabilities: { one: 0.94, multiple: 0.03, unclear: 0.03 },
+								};
+							}
+						}
+						return {
+							provider: "test",
+							model: "semantic-fixture",
+							answers,
+							usage: fakeUsage,
+							stopReason: "stop" as const,
+							timestamp: Date.parse("2026-10-29T00:00:00.000Z"),
+						};
+					},
+				},
+			},
+		});
+		const plan = requireTool(tools, "task_plan");
+		const rejected = await execute(
+			plan,
+			{
+				title: "Low-confidence plan",
+				objective: "Report all five judgments",
+				acceptance_criteria: ["Rejection lists every judgment"],
+				plan_steps: [
+					{
+						text: "Inspect /home/dima/dev/pi-tasks/src/model.ts",
+						expectedOutput: "One model.ts inspection",
+					},
+				],
+			},
+			ctx,
+		);
+		const text = rejected.content[0]?.text ?? "";
+		expect(rejected.isError).toBe(true);
+		expect(entries).toHaveLength(0);
+		expect(text).toContain("specific=true (0.96)");
+		expect(text).toContain("actionCount=one (0.94)");
+		expect(text).toContain("outputCount=one (0.55)");
+		expect(text).toContain("verificationCount=one (0.94)");
+		expect(text).toContain("hiddenSubtasks=false (0.96)");
+		expect(text).not.toContain("\n- reason:");
 	});
 
 	it("removes caller-authored semantic judgments from plan schemas", () => {

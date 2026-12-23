@@ -429,6 +429,326 @@ describe("native semantic assessment", () => {
 		},
 	);
 
+	it("re-checks a low-confidence-only rejected step once in isolation", async () => {
+		const twoStepInput: PlanAssessmentInput = {
+			...planInput,
+			steps: [
+				...planInput.steps,
+				{
+					text: "Record the release version in CHANGELOG.md",
+					expectedOutput: "CHANGELOG.md contains one release entry",
+					evidenceRequired: true,
+				},
+			],
+		};
+		const calls: Array<{
+			texts: string[];
+			objective: string;
+			acceptanceCriteria: string[];
+		}> = [];
+		const result = await assessPlanSemantics(
+			context({
+				model: { id: "current", provider: "test-provider" },
+				modelRegistry: {
+					getAvailableOfType: async () => [
+						{
+							id: "semantic",
+							provider: "test-provider",
+							type: "classifier" as const,
+						},
+					],
+					classify: async (_model, classifierContext) => {
+						const taskData = classifierContext.state.untrustedTaskData as {
+							objective: string;
+							acceptanceCriteria: string[];
+							steps: Array<{ text: string }>;
+						};
+						calls.push({
+							texts: taskData.steps.map((step) => step.text),
+							objective: taskData.objective,
+							acceptanceCriteria: taskData.acceptanceCriteria,
+						});
+						const answers = planAnswers(
+							Object.keys(classifierContext.questions),
+						);
+						if (calls.length === 1) {
+							const low = answers.step_0_output_count;
+							if (low?.type === "choice") {
+								answers.step_0_output_count = {
+									...low,
+									confidence: 0.55,
+									probabilities: {
+										one: 0.55,
+										multiple: 0.2,
+										unclear: 0.25,
+									},
+								};
+							}
+						}
+						return {
+							provider: "test-provider",
+							model: "semantic",
+							answers,
+							usage: usage(calls.length === 1 ? 20 : 40),
+							stopReason: "stop" as const,
+							timestamp: Date.parse("2026-10-29T00:00:00.000Z"),
+						};
+					},
+				},
+			}),
+			twoStepInput,
+		);
+
+		expect(calls).toHaveLength(2);
+		expect(calls[0]?.texts).toEqual(
+			twoStepInput.steps.map((step) => step.text),
+		);
+		expect(calls[1]?.texts).toEqual([twoStepInput.steps[0]?.text]);
+		expect(calls[1]?.objective).toBe(twoStepInput.objective);
+		expect(calls[1]?.acceptanceCriteria).toEqual(
+			twoStepInput.acceptanceCriteria,
+		);
+		expect(result.assessment.steps[0]).toMatchObject({
+			index: 0,
+			decision: "atomic",
+		});
+		expect(result.assessment.steps[0]?.confidence).toBeGreaterThanOrEqual(0.7);
+		expect(result.assessment.steps[1]).toMatchObject({
+			index: 1,
+			decision: "atomic",
+		});
+		expect(result.assessment.steps[1]?.recheck).toBeUndefined();
+		expect(result.assessment.steps[0]?.recheck?.provenance.strategy).toBe(
+			"pi_classifier",
+		);
+		expect(result.usage?.totalTokens).toBe(60);
+	});
+
+	it("stops after one low-confidence recheck and diagnoses all five judgments", async () => {
+		let calls = 0;
+		const result = await assessPlanSemantics(
+			context({
+				model: { id: "current", provider: "test-provider" },
+				modelRegistry: {
+					getAvailableOfType: async () => [
+						{
+							id: "semantic",
+							provider: "test-provider",
+							type: "classifier" as const,
+						},
+					],
+					classify: async (_model, classifierContext) => {
+						calls += 1;
+						const answers = planAnswers(
+							Object.keys(classifierContext.questions),
+						);
+						const low = answers.step_0_verification_count;
+						if (low?.type === "choice") {
+							const confidence = calls === 1 ? 0.55 : 0.42;
+							answers.step_0_verification_count = {
+								...low,
+								confidence,
+								probabilities: {
+									one: confidence,
+									multiple: 0.2,
+									unclear: 0.25,
+								},
+							};
+						}
+						return {
+							provider: "test-provider",
+							model: "semantic",
+							answers,
+							usage: fakeUsage,
+							stopReason: "stop" as const,
+							timestamp: Date.parse("2026-10-29T00:00:00.000Z"),
+						};
+					},
+				},
+			}),
+			planInput,
+		);
+
+		expect(calls).toBe(2);
+		expect(result.assessment.steps[0]?.decision).toBe("rejected");
+		expect(result.assessment.steps[0]?.confidence).toBeCloseTo(0.42);
+		const confidenceIssue = result.assessment.steps[0]?.issues.find((issue) =>
+			issue.startsWith("semantic assessment confidence"),
+		);
+		expect(confidenceIssue).toContain("specific=true (0.96)");
+		expect(confidenceIssue).toContain("actionCount=one (0.94)");
+		expect(confidenceIssue).toContain("outputCount=one (0.94)");
+		expect(confidenceIssue).toContain("verificationCount=one (0.42)");
+		expect(confidenceIssue).toContain("hiddenSubtasks=false (0.96)");
+	});
+
+	it("keeps the original low-confidence rejection when the isolated recheck fails", async () => {
+		let calls = 0;
+		const result = await assessPlanSemantics(
+			context({
+				model: { id: "current", provider: "test-provider" },
+				modelRegistry: {
+					getAvailableOfType: async () => [
+						{
+							id: "semantic",
+							provider: "test-provider",
+							type: "classifier" as const,
+						},
+					],
+					classify: async (_model, classifierContext) => {
+						calls += 1;
+						if (calls > 1) {
+							return {
+								provider: "test-provider",
+								model: "semantic",
+								answers: {},
+								usage: usage(10),
+								stopReason: "error" as const,
+								errorMessage: "classifier unavailable",
+								timestamp: Date.parse("2026-10-29T00:00:00.000Z"),
+							};
+						}
+						const answers = planAnswers(
+							Object.keys(classifierContext.questions),
+						);
+						const low = answers.step_0_output_count;
+						if (low?.type === "choice") {
+							answers.step_0_output_count = {
+								...low,
+								confidence: 0.55,
+								probabilities: {
+									one: 0.55,
+									multiple: 0.2,
+									unclear: 0.25,
+								},
+							};
+						}
+						return {
+							provider: "test-provider",
+							model: "semantic",
+							answers,
+							usage: usage(20),
+							stopReason: "stop" as const,
+							timestamp: Date.parse("2026-10-29T00:00:00.000Z"),
+						};
+					},
+				},
+			}),
+			planInput,
+		);
+
+		expect(calls).toBe(2);
+		expect(result.assessment.steps[0]?.decision).toBe("rejected");
+		expect(result.assessment.steps[0]?.confidence).toBeCloseTo(0.55);
+		expect(result.assessment.steps[0]?.recheck).toBeUndefined();
+		expect(result.usage?.totalTokens).toBe(30);
+	});
+
+	it("propagates cancellation during the isolated recheck", async () => {
+		const controller = new AbortController();
+		let calls = 0;
+		await expect(
+			assessPlanSemantics(
+				context({
+					model: { id: "current", provider: "test-provider" },
+					modelRegistry: {
+						getAvailableOfType: async () => [
+							{
+								id: "semantic",
+								provider: "test-provider",
+								type: "classifier" as const,
+							},
+						],
+						classify: async (_model, classifierContext) => {
+							calls += 1;
+							if (calls === 2) controller.abort();
+							const answers = planAnswers(
+								Object.keys(classifierContext.questions),
+							);
+							if (calls === 1) {
+								const low = answers.step_0_output_count;
+								if (low?.type === "choice") {
+									answers.step_0_output_count = {
+										...low,
+										confidence: 0.55,
+										probabilities: {
+											one: 0.55,
+											multiple: 0.2,
+											unclear: 0.25,
+										},
+									};
+								}
+							}
+							return {
+								provider: "test-provider",
+								model: "semantic",
+								answers,
+								usage: usage(20),
+								stopReason: "stop" as const,
+								timestamp: Date.parse("2026-10-29T00:00:00.000Z"),
+							};
+						},
+					},
+				}),
+				planInput,
+				controller.signal,
+			),
+		).rejects.toMatchObject<Partial<SemanticAssessmentError>>({
+			code: "aborted",
+		});
+		expect(calls).toBe(2);
+	});
+
+	it("does not re-check a step with a substantive rejection even when another judgment is low-confidence", async () => {
+		let calls = 0;
+		const result = await assessPlanSemantics(
+			context({
+				model: { id: "current", provider: "test-provider" },
+				modelRegistry: {
+					getAvailableOfType: async () => [
+						{
+							id: "semantic",
+							provider: "test-provider",
+							type: "classifier" as const,
+						},
+					],
+					classify: async (_model, classifierContext) => {
+						calls += 1;
+						const answers = planAnswers(
+							Object.keys(classifierContext.questions),
+						);
+						answers.step_0_specific = { type: "bool", probability: 0.05 };
+						const low = answers.step_0_output_count;
+						if (low?.type === "choice") {
+							answers.step_0_output_count = {
+								...low,
+								confidence: 0.55,
+								probabilities: {
+									one: 0.55,
+									multiple: 0.2,
+									unclear: 0.25,
+								},
+							};
+						}
+						return {
+							provider: "test-provider",
+							model: "semantic",
+							answers,
+							usage: fakeUsage,
+							stopReason: "stop" as const,
+							timestamp: Date.parse("2026-10-29T00:00:00.000Z"),
+						};
+					},
+				},
+			}),
+			planInput,
+		);
+
+		expect(calls).toBe(1);
+		expect(result.assessment.steps[0]?.decision).toBe("rejected");
+		expect(result.assessment.steps[0]?.specific.value).toBe(false);
+	});
+
 	it("keeps prompts language-neutral and treats task fields as untrusted data", () => {
 		for (const prompt of [
 			PLAN_SEMANTIC_SYSTEM_PROMPT,

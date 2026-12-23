@@ -387,6 +387,96 @@ describe("task reducer", () => {
 		).toThrow("failed semantic assessment");
 	});
 
+	it("keeps legacy low-confidence issue wording readable during replay", () => {
+		const base = created();
+		if (base.type !== "task.created" || !base.planSteps) {
+			throw new Error("Expected a task creation event");
+		}
+		const input = {
+			title: base.title,
+			objective: base.objective,
+			acceptanceCriteria: base.acceptanceCriteria,
+			steps: base.planSteps,
+		};
+		const semanticAssessment = planAssessment(input);
+		const first = semanticAssessment.steps[0];
+		if (!first) throw new Error("Expected one semantic assessment");
+		first.decision = "rejected";
+		first.specific = { value: true, confidence: 0.95 };
+		first.actionCount = { value: "one", confidence: 0.95 };
+		first.outputCount = { value: "one", confidence: 0.95 };
+		first.verificationCount = { value: "one", confidence: 0.55 };
+		first.hiddenSubtasks = { value: false, confidence: 0.95 };
+		first.confidence = 0.55;
+		first.issues = ["semantic assessment confidence 0.55 is below 0.70"];
+
+		expect(() =>
+			apply([
+				{
+					...base,
+					version: 2,
+					semanticAssessment,
+				},
+			]),
+		).toThrow("failed semantic assessment");
+	});
+
+	it("rejects recheck metadata whose input hash does not match the isolated step", () => {
+		const base = created();
+		if (base.type !== "task.created" || !base.planSteps) {
+			throw new Error("Expected a task creation event");
+		}
+		const input = {
+			title: base.title,
+			objective: base.objective,
+			acceptanceCriteria: base.acceptanceCriteria,
+			steps: base.planSteps,
+		};
+		const semanticAssessment = planAssessment(input);
+		const first = semanticAssessment.steps[0];
+		if (!first) throw new Error("Expected one semantic assessment");
+		first.recheck = {
+			provenance: {
+				...semanticAssessment.provenance,
+				inputHash: "0".repeat(64),
+			},
+		};
+
+		expect(() =>
+			apply([
+				{
+					...base,
+					version: 2,
+					semanticAssessment,
+				},
+			]),
+		).toThrow("recheck input hash does not match its step");
+	});
+
+	it("replays a version 2 semantic assessment without recheck metadata", () => {
+		const base = created();
+		if (base.type !== "task.created" || !base.planSteps) {
+			throw new Error("Expected a task creation event");
+		}
+		const input = {
+			title: base.title,
+			objective: base.objective,
+			acceptanceCriteria: base.acceptanceCriteria,
+			steps: base.planSteps,
+		};
+		const semanticAssessment = planAssessment(input);
+		expect(semanticAssessment.steps[0]?.recheck).toBeUndefined();
+
+		const state = apply([
+			{
+				...base,
+				version: 2,
+				semanticAssessment,
+			},
+		]);
+		expect(state.tasks.T1.planSteps[0]?.decompositionStatus).toBe("atomic");
+	});
+
 	it("rejects a semantic assessment copied to changed plan input", () => {
 		const base = created();
 		if (base.type !== "task.created" || !base.planSteps) {

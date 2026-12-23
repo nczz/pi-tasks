@@ -22,11 +22,13 @@ import {
 	type TaskStepInput,
 } from "./model.ts";
 import {
+	formatStepJudgmentDiagnostics,
 	hashEvidenceAssessmentInput,
 	hashPlanAssessmentInput,
 	hashStepSemanticInput,
 	MIN_SEMANTIC_CONFIDENCE,
 	type PlanAssessmentInput,
+	planStepSemanticIssues,
 } from "./semantic-assessment.ts";
 import { snapshotStateIssue } from "./snapshot-validation.ts";
 
@@ -659,13 +661,14 @@ function validatePlanSemanticAssessment(
 				`Semantic assessment result ${index + 1} does not match its plan step`,
 			);
 		}
-		validateStepSemanticAssessment(result, index);
+		validateStepSemanticAssessment(result, index, input);
 	}
 }
 
 function validateStepSemanticAssessment(
 	assessment: StepSemanticAssessment,
 	index: number,
+	input: PlanAssessmentInput,
 ): void {
 	if (
 		typeof assessment.specific?.value !== "boolean" ||
@@ -693,17 +696,12 @@ function validateStepSemanticAssessment(
 			`Semantic assessment result ${index + 1} has invalid confidence`,
 		);
 	}
-	const expectedIssues = expectedPlanSemanticIssues(assessment);
-	if (
-		assessment.issues.length !== expectedIssues.length ||
-		assessment.issues.some(
-			(issue, issueIndex) => issue !== expectedIssues[issueIndex],
-		)
-	) {
+	if (!hasExpectedPlanSemanticIssues(assessment)) {
 		throw new TaskTransitionError(
 			`Semantic assessment result ${index + 1} has inconsistent issues`,
 		);
 	}
+	validateStepSemanticRecheck(assessment, index, input);
 	const minimumConfidence = Math.min(...confidences.slice(0, 5));
 	if (assessment.confidence !== minimumConfidence) {
 		throw new TaskTransitionError(
@@ -735,32 +733,61 @@ function validateStepSemanticAssessment(
 	}
 }
 
-function expectedPlanSemanticIssues(
+function hasExpectedPlanSemanticIssues(
 	assessment: StepSemanticAssessment,
-): string[] {
-	const issues: string[] = [];
-	if (!assessment.specific.value)
-		issues.push("step description is not specific enough");
-	if (assessment.actionCount.value === "multiple")
-		issues.push("step contains multiple independent actions");
-	if (assessment.actionCount.value === "unclear")
-		issues.push("independent action count is unclear");
-	if (assessment.outputCount.value === "multiple")
-		issues.push("step contains multiple independently observable outputs");
-	if (assessment.outputCount.value === "unclear")
-		issues.push("observable output count is unclear");
-	if (assessment.verificationCount.value === "multiple")
-		issues.push("step requires multiple independent verification methods");
-	if (assessment.verificationCount.value === "unclear")
-		issues.push("verification method count is unclear");
-	if (assessment.hiddenSubtasks.value)
-		issues.push("step contains hidden subtasks");
-	if (assessment.confidence < MIN_SEMANTIC_CONFIDENCE) {
-		issues.push(
-			`semantic assessment confidence ${assessment.confidence.toFixed(2)} is below ${MIN_SEMANTIC_CONFIDENCE.toFixed(2)}`,
+): boolean {
+	const expectedIssues = planStepSemanticIssues(assessment);
+	if (sameStrings(assessment.issues, expectedIssues)) return true;
+	if (assessment.confidence >= MIN_SEMANTIC_CONFIDENCE) return false;
+	const legacyIssues = [
+		...expectedIssues.slice(0, -1),
+		`semantic assessment confidence ${assessment.confidence.toFixed(2)} is below ${MIN_SEMANTIC_CONFIDENCE.toFixed(2)}`,
+	];
+	return sameStrings(assessment.issues, legacyIssues);
+}
+
+function sameStrings(left: string[], right: string[]): boolean {
+	return (
+		left.length === right.length &&
+		left.every((value, index) => value === right[index])
+	);
+}
+
+function validateStepSemanticRecheck(
+	assessment: StepSemanticAssessment,
+	index: number,
+	input: PlanAssessmentInput,
+): void {
+	if (assessment.recheck === undefined) return;
+	if (
+		!assessment.recheck ||
+		typeof assessment.recheck !== "object" ||
+		Array.isArray(assessment.recheck)
+	) {
+		throw new TaskTransitionError(
+			`Semantic assessment result ${index + 1} has invalid recheck metadata`,
 		);
 	}
-	return issues;
+	validateSemanticProvenance(
+		assessment.recheck.provenance,
+		"Semantic step recheck",
+	);
+	const step = input.steps[index];
+	if (!step) return;
+	const isolatedInput: PlanAssessmentInput = {
+		...(input.title !== undefined ? { title: input.title } : {}),
+		objective: input.objective,
+		acceptanceCriteria: input.acceptanceCriteria,
+		steps: [step],
+	};
+	if (
+		assessment.recheck.provenance.inputHash !==
+		hashPlanAssessmentInput(isolatedInput)
+	) {
+		throw new TaskTransitionError(
+			`Semantic assessment result ${index + 1} recheck input hash does not match its step`,
+		);
+	}
 }
 
 function createPlanSteps(
@@ -838,8 +865,15 @@ function createPlanStep(
 		}
 	}
 	if (semanticAssessment?.decision === "rejected") {
+		const issues =
+			semanticAssessment.issues.join("; ") ||
+			"model confidence was insufficient";
+		const diagnostics =
+			semanticAssessment.confidence >= MIN_SEMANTIC_CONFIDENCE
+				? `; judgments: ${formatStepJudgmentDiagnostics(semanticAssessment)}`
+				: "";
 		throw new TaskTransitionError(
-			`Plan step ${index + 1} failed semantic assessment: ${semanticAssessment.issues.join("; ") || "model confidence was insufficient"}`,
+			`Plan step ${index + 1} failed semantic assessment: ${issues}${diagnostics}`,
 		);
 	}
 	const granularityCheck = semanticAssessment

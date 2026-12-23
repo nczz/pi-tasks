@@ -277,7 +277,8 @@ Rules:
 - Before persistence, `task_plan` and `task_decompose` submit all candidate steps in one native-model semantic assessment. The model judges specificity, independent action count, independently observable output count, independent verification-method count, and hidden subtasks in the source language.
 - A conjunction, keyword, filename, punctuation, or text length does not determine atomicity. Multiple actions are independently executable operations that could be ordered, omitted, or verified separately.
 - High-confidence specific work with one action, output, and verification method and no hidden subtasks becomes `atomic`; valid multi-operation work becomes `needs_breakdown`; unclear, non-specific, or low-confidence work is rejected without persistence.
-- Every successful version 2 creation/decomposition event stores the typed assessment and provenance. Reducer replay validates the stored input hashes and decisions but never invokes a model. Version 1 history remains readable without retroactive inference.
+- A step rejected solely because the minimum of its five judgment confidences is below 0.70 is re-assessed once in isolation with only that step. Substantive rejections are not retried, the isolated attempt does not repeat, and the threshold remains 0.70. Rejection diagnostics name all five judgments with values and confidences.
+- Every successful version 2 creation/decomposition event stores the typed assessment and provenance. Reducer replay validates the stored input hashes and decisions but never invokes a model. Optional recheck provenance is additive; version 1 history and older version 2 assessments without recheck metadata or with legacy low-confidence issue wording remain readable without retroactive inference.
 - Plan creation and decomposition validate every submitted step before rejecting an event and report all invalid step numbers in one error without persisting partial state.
 - The first step is active when the task is activated.
 - Agents must complete or skip the current open step before advancing.
@@ -297,7 +298,7 @@ Version 2 semantic assessments persist:
 - native strategy: `pi_classifier`, `pi_chat`, or `omp_ephemeral`;
 - provider and model identifiers;
 - canonical input hash and assessment timestamp;
-- typed boolean/count judgments, confidence, bounded issues, and the derived decision.
+- typed boolean/count judgments, confidence, bounded issues, the derived decision, and optional isolated recheck provenance.
 
 Inference is allowed only while executing `task_plan`, `task_decompose`, or a
 passing `task_evidence` call. Session replay, restore, fork navigation, reducer

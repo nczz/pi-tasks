@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+- Added a one-time isolated re-assessment for plan steps rejected only by classifier confidence below 0.70, including all five judgment values and confidences in semantic rejection diagnostics and optional persisted recheck provenance.
+
+### Changed
+- Removed the duplicate rejection reason from Recovery text while keeping the structured error reason in details.
+- Preserved replay compatibility for older version 1/2 semantic assessments without recheck metadata and for legacy low-confidence issue wording.
+
 ## [0.3.3] - 2026-12-20
 
 ### Fixed
