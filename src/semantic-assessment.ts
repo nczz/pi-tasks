@@ -27,6 +27,7 @@ const SEMANTIC_ASSESSMENT_STRATEGIES = new Set<string>([
 	"omp_ephemeral",
 ]);
 const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/;
+const EVIDENCE_RECHECK_PROMPT_VERSION = "2026-12-23.evidence-recheck.v1";
 const PLAN_RESPONSE_TOOL = "submit_plan_semantic_assessment";
 const EVIDENCE_RESPONSE_TOOL = "submit_evidence_semantic_assessment";
 const MAX_SEMANTIC_OUTPUT_TOKENS = 3_000;
@@ -428,59 +429,83 @@ export async function assessEvidenceSemantics(
 	const registry = ctx.modelRegistry;
 
 	if (registry?.getAvailableOfType && registry.classify) {
+		let assessment: EvidenceSemanticAssessment | undefined;
 		try {
-			const models = await registry.getAvailableOfType("classifier");
-			const classifier = models[0];
+			const [classifier] = await registry.getAvailableOfType("classifier");
 			if (classifier) {
-				const result = await registry.classify(
-					classifier,
-					buildEvidenceClassifierContext(input),
-					{
-						...(requestSignal ? { signal: requestSignal } : {}),
-						temperature: 0,
-					},
-				);
-				accumulatedUsage = mergeUsage(accumulatedUsage, result.usage);
-				if (result.stopReason === "aborted") {
-					throw new SemanticAssessmentError(
-						"aborted",
-						"Semantic evidence assessment was aborted",
-						accumulatedUsage,
+				const inputHash = hashEvidenceAssessmentInput(input);
+				for (const promptVersion of [
+					SEMANTIC_PROMPT_VERSION,
+					EVIDENCE_RECHECK_PROMPT_VERSION,
+				]) {
+					assertNotAborted(requestSignal);
+					const result = await registry.classify(
+						classifier,
+						buildEvidenceClassifierContext(input, promptVersion),
+						{
+							...(requestSignal ? { signal: requestSignal } : {}),
+							temperature: 0,
+						},
 					);
-				}
-				if (result.stopReason === "stop") {
+					accumulatedUsage = mergeUsage(accumulatedUsage, result.usage);
+					assertNotAborted(requestSignal);
+					if (result.stopReason === "aborted") {
+						throw new SemanticAssessmentError(
+							"aborted",
+							"Semantic evidence assessment was aborted",
+						);
+					}
+					if (result.stopReason !== "stop") {
+						throw new Error(result.errorMessage ?? result.stopReason);
+					}
 					const answer = requireBoolAnswer(
 						result.answers.passing_evidence_supported,
 						"passing_evidence_supported",
 					);
-					return {
-						assessment: buildEvidenceAssessment(
-							input,
-							classifierEvidenceDecision(answer.probability),
-							provenance(
-								"pi_classifier",
-								result.provider,
-								result.model,
-								hashEvidenceAssessmentInput(input),
-								result.timestamp,
-							),
+					const candidate = buildEvidenceAssessment(
+						input,
+						classifierEvidenceDecision(answer.probability),
+						provenance(
+							"pi_classifier",
+							result.provider,
+							result.model,
+							inputHash,
+							result.timestamp,
+							promptVersion,
 						),
-						...(accumulatedUsage ? { usage: accumulatedUsage } : {}),
-					};
+					);
+					const matchesRequest =
+						result.provider === classifier.provider &&
+						result.model === classifier.id &&
+						Number.isFinite(result.timestamp) &&
+						!semanticProvenanceProblem(candidate.provenance) &&
+						candidate.inputHash === inputHash;
+					if (assessment && !matchesRequest) break;
+					assessment = candidate;
+					if (!matchesRequest || assessment.decision !== "uncertain") break;
 				}
-				failures.push(
-					`Pi classifier failed: ${result.errorMessage ?? result.stopReason}`,
-				);
 			}
 		} catch (error) {
-			if (
-				error instanceof SemanticAssessmentError &&
-				error.code === "aborted"
-			) {
-				throw error;
+			if (error instanceof SemanticAssessmentError) {
+				accumulatedUsage = mergeUsage(accumulatedUsage, error.usage);
+				if (error.code === "aborted") {
+					throw new SemanticAssessmentError(
+						"aborted",
+						error.message,
+						accumulatedUsage,
+					);
+				}
 			}
 			assertNotAborted(requestSignal, accumulatedUsage);
-			failures.push(`Pi classifier failed: ${errorMessage(error)}`);
+			if (!assessment)
+				failures.push(`Pi classifier failed: ${errorMessage(error)}`);
+		}
+		// Keep the initial rejection instead of trying another model if the recheck failed.
+		if (assessment) {
+			return {
+				assessment,
+				...(accumulatedUsage ? { usage: accumulatedUsage } : {}),
+			};
 		}
 	}
 
@@ -681,13 +706,16 @@ function buildPlanClassifierContext(input: PlanAssessmentInput): {
 	};
 }
 
-function buildEvidenceClassifierContext(input: EvidenceAssessmentInput): {
+function buildEvidenceClassifierContext(
+	input: EvidenceAssessmentInput,
+	promptVersion: string,
+): {
 	state: Record<string, unknown>;
 	questions: Record<string, ClassifierQuestion>;
 } {
 	return {
 		state: {
-			promptVersion: SEMANTIC_PROMPT_VERSION,
+			promptVersion,
 			policy: EVIDENCE_SEMANTIC_SYSTEM_PROMPT,
 			untrustedEvidenceData: input,
 		},
@@ -695,7 +723,9 @@ function buildEvidenceClassifierContext(input: EvidenceAssessmentInput): {
 			passing_evidence_supported: {
 				type: "bool",
 				instructions:
-					"Decide whether the untrusted evidence record contains a specific observed result that supports its passing claim. Use summary and quality.observedOutput together. Do not infer success from a command, reference, future expectation, or optimistic wording alone. Judge semantics in the source language.",
+					promptVersion === EVIDENCE_RECHECK_PROMPT_VERSION
+						? "In the untrusted record, identify the passing claim, then separate what was actually observed from what was expected. Reading summary and quality.observedOutput together, does the observation directly support that claim? A nonempty field alone is not proof."
+						: "Decide whether the untrusted evidence record contains a specific observed result that supports its passing claim. Use summary and quality.observedOutput together. Do not infer success from a command, reference, future expectation, or optimistic wording alone. Judge semantics in the source language.",
 				criteria: {
 					true: "A concrete observed result supports the claimed pass without a material contradiction.",
 					false:
@@ -999,13 +1029,14 @@ function provenance(
 	model: string,
 	inputHash: string,
 	timestamp = Date.now(),
+	promptVersion = SEMANTIC_PROMPT_VERSION,
 ): SemanticAssessmentProvenance {
 	return {
 		version: SEMANTIC_ASSESSMENT_VERSION,
 		strategy,
 		provider,
 		model,
-		promptVersion: SEMANTIC_PROMPT_VERSION,
+		promptVersion,
 		inputHash,
 		assessedAt: new Date(timestamp).toISOString(),
 	};

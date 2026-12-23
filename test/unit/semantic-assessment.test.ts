@@ -1,8 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type {
 	AssistantMessage,
 	ClassifierAnswer,
+	ClassifierResult,
 	ExtensionContext,
+	ModelRegistry,
 	ModelUsage,
 } from "../../src/pi-types.ts";
 import {
@@ -10,9 +12,11 @@ import {
 	assessPlanSemantics,
 	EVIDENCE_SEMANTIC_SYSTEM_PROMPT,
 	type EvidenceAssessmentInput,
+	hashEvidenceAssessmentInput,
 	PLAN_SEMANTIC_SYSTEM_PROMPT,
 	type PlanAssessmentInput,
-	type SemanticAssessmentError,
+	SEMANTIC_PROMPT_VERSION,
+	SemanticAssessmentError,
 } from "../../src/semantic-assessment.ts";
 import { fakeUsage } from "./semantic-fixture.ts";
 
@@ -85,6 +89,48 @@ function usage(totalTokens: number): ModelUsage {
 		totalTokens,
 		cost: { ...fakeUsage.cost, total: totalTokens / 100_000 },
 	};
+}
+
+function evidenceClassifier(
+	probabilities: readonly number[],
+	adjust?: (result: ClassifierResult, call: number) => void,
+) {
+	const model = {
+		id: "semantic",
+		provider: "test-provider",
+		type: "classifier",
+	} as const;
+	const classify = vi.fn<NonNullable<ModelRegistry["classify"]>>(async () => {
+		const call = classify.mock.calls.length;
+		const result: ClassifierResult = {
+			provider: model.provider,
+			model: model.id,
+			answers: {
+				passing_evidence_supported: {
+					type: "bool",
+					probability: probabilities[call - 1] ?? Number.NaN,
+				},
+			},
+			usage: usage(20 * call),
+			stopReason: "stop",
+			timestamp: call * 1000,
+		};
+		adjust?.(result, call);
+		return result;
+	});
+	const streamSimple = vi.fn<NonNullable<ModelRegistry["streamSimple"]>>();
+	const runEphemeralTurn =
+		vi.fn<NonNullable<ExtensionContext["runEphemeralTurn"]>>();
+	const ctx = context({
+		model,
+		modelRegistry: {
+			getAvailableOfType: async () => [model],
+			classify,
+			streamSimple,
+		},
+		runEphemeralTurn,
+	});
+	return { ctx, calls: classify.mock.calls, streamSimple, runEphemeralTurn };
 }
 
 function planPayload() {
@@ -215,41 +261,207 @@ describe("native semantic assessment", () => {
 		expect(result.assessment.provenance.strategy).toBe("omp_ephemeral");
 	});
 
-	it("classifies passing evidence semantically rather than by wording", async () => {
-		let questionInstructions = "";
-		const result = await assessEvidenceSemantics(
-			context({
-				modelRegistry: {
-					getAvailableOfType: async () => [
-						{ id: "semantic", provider: "test-provider", type: "classifier" },
-					],
-					classify: async (_model, classifierContext) => {
-						const question =
-							classifierContext.questions.passing_evidence_supported;
-						questionInstructions = question?.instructions ?? "";
-						return {
-							provider: "test-provider",
-							model: "semantic",
-							answers: {
-								passing_evidence_supported: {
-									type: "bool",
-									probability: 0.05,
-								},
-							},
-							stopReason: "stop",
-							timestamp: Date.now(),
-						};
-					},
-				},
-			}),
-			evidenceInput,
-		);
+	it.each([
+		[0.7, "supported", []],
+		[0.05, "unsupported", ["missing_observation"]],
+	] as const)(
+		"does not recheck decisive evidence at %s",
+		async (probability, decision, issues) => {
+			const { ctx, calls } = evidenceClassifier([probability]);
+			const run = await assessEvidenceSemantics(ctx, evidenceInput);
+			expect(calls).toHaveLength(1);
+			expect(
+				calls[0]?.[1].questions.passing_evidence_supported?.instructions,
+			).toContain("Judge semantics in the source language");
+			expect(run.assessment).toMatchObject({
+				decision,
+				issues,
+				provenance: { promptVersion: SEMANTIC_PROMPT_VERSION },
+			});
+		},
+	);
 
-		expect(questionInstructions).toContain(
-			"Judge semantics in the source language",
+	it("asks the same classifier to relate the observation to the claim on the same untrusted record", async () => {
+		const { ctx, calls } = evidenceClassifier([0.5, 0.7]);
+		const run = await assessEvidenceSemantics(ctx, evidenceInput);
+		expect(calls).toHaveLength(2);
+		expect(run.assessment.decision).toBe("supported");
+		const initial = calls[0]?.[1];
+		const retry = calls[1]?.[1];
+		expect(calls[1]?.[0]).toBe(calls[0]?.[0]);
+		expect(initial?.state.untrustedEvidenceData).toEqual(evidenceInput);
+		expect(retry?.state).toEqual({
+			policy: EVIDENCE_SEMANTIC_SYSTEM_PROMPT,
+			untrustedEvidenceData: evidenceInput,
+			promptVersion: expect.stringContaining("recheck"),
+		});
+		const question = retry?.questions.passing_evidence_supported;
+		expect(question?.type).toBe("bool");
+		expect(question?.instructions).not.toBe(
+			initial?.questions.passing_evidence_supported?.instructions,
 		);
-		expect(result.assessment.decision).toBe("unsupported");
-		expect(result.assessment.issues).toEqual(["missing_observation"]);
+		expect(question?.instructions).toMatch(/claim.*observ.*support/i);
+		const inputHash = hashEvidenceAssessmentInput(evidenceInput);
+		expect(run.assessment).toMatchObject({
+			confidence: 0.7,
+			inputHash,
+			issues: [],
+			provenance: {
+				inputHash,
+				strategy: "pi_classifier",
+				promptVersion: retry?.state.promptVersion,
+				assessedAt: new Date(2000).toISOString(),
+			},
+		});
+		expect(run.usage?.totalTokens).toBe(60);
+		expect(run.usage?.cost.total).toBeCloseTo(0.0006, 8);
+	});
+
+	it.each([
+		[[0.5, 0.5], "uncertain"],
+		[[0.5, 0.699], "uncertain"],
+		[[0.5, 0.1], "unsupported"],
+	] as const)(
+		"stops at a second non-passing evidence result for %j",
+		async (probabilities, decision) => {
+			const { ctx, calls } = evidenceClassifier(probabilities);
+			const run = await assessEvidenceSemantics(ctx, evidenceInput);
+			expect(calls).toHaveLength(2);
+			expect(run.assessment.decision).toBe(decision);
+			expect(run.assessment.provenance.promptVersion).toContain("recheck");
+			expect(run.usage?.totalTokens).toBe(60);
+		},
+	);
+
+	it("does not recheck uncertain evidence with invalid initial provenance", async () => {
+		const { ctx, calls } = evidenceClassifier([0.5, 0.9], (result) => {
+			result.provider = "";
+		});
+		const run = await assessEvidenceSemantics(ctx, evidenceInput);
+		expect(calls).toHaveLength(1);
+		expect(run.assessment.decision).toBe("uncertain");
+	});
+
+	it.each([
+		["missing answer", { answers: {} }],
+		[
+			"invalid probability",
+			{
+				answers: {
+					passing_evidence_supported: { type: "bool", probability: 1.1 },
+				},
+			},
+		],
+		["different provider", { provider: "other" }],
+		["different model", { model: "other" }],
+		["invalid timestamp", { timestamp: Number.NaN }],
+		["provider error", { stopReason: "error" }],
+		["provider exception", undefined],
+	] as const)(
+		"preserves uncertain evidence without fallback on recheck %s",
+		async (_failure, change) => {
+			const { ctx, calls, streamSimple, runEphemeralTurn } = evidenceClassifier(
+				[0.5, 0.9],
+				(result, call) => {
+					if (call !== 2) return;
+					if (!change) throw new Error("provider unavailable");
+					Object.assign(result, change);
+				},
+			);
+			const run = await assessEvidenceSemantics(ctx, evidenceInput);
+			expect(calls).toHaveLength(2);
+			expect(run.assessment).toMatchObject({
+				decision: "uncertain",
+				confidence: 0.5,
+				issues: ["uncertain"],
+				provenance: { promptVersion: SEMANTIC_PROMPT_VERSION },
+			});
+			expect(run.usage?.totalTokens).toBe(change ? 60 : 20);
+			expect(streamSimple).not.toHaveBeenCalled();
+			expect(runEphemeralTurn).not.toHaveBeenCalled();
+		},
+	);
+
+	it("discards a recheck if the evidence changed during classification", async () => {
+		const input = structuredClone(evidenceInput);
+		const { ctx, calls } = evidenceClassifier([0.5, 0.9], (_result, call) => {
+			if (call === 2) input.summary = "a different claim";
+		});
+		const run = await assessEvidenceSemantics(ctx, input);
+		expect(calls).toHaveLength(2);
+		expect(run.assessment.decision).toBe("uncertain");
+		expect(run.assessment.inputHash).toBe(
+			hashEvidenceAssessmentInput(evidenceInput),
+		);
+	});
+
+	it.each(["signal", "aborted", "error"] as const)(
+		"propagates evidence recheck cancellation via %s and both usages",
+		async (reason) => {
+			const controller = new AbortController();
+			const { ctx, calls } = evidenceClassifier([0.5, 0.9], (result, call) => {
+				if (call !== 2) return;
+				if (reason !== "signal") result.stopReason = reason;
+				if (reason !== "aborted") controller.abort();
+			});
+			await expect(
+				assessEvidenceSemantics(ctx, evidenceInput, controller.signal),
+			).rejects.toMatchObject({
+				code: "aborted",
+				usage: { totalTokens: 60 },
+			});
+			expect(calls).toHaveLength(2);
+			expect(calls[1]?.[2]?.signal).toBe(controller.signal);
+		},
+	);
+
+	it.each(["aborted", "provider_error"] as const)(
+		"counts usage reported by a thrown recheck %s",
+		async (code) => {
+			const { ctx } = evidenceClassifier([0.5], (result, call) => {
+				if (call === 2)
+					throw new SemanticAssessmentError(code, "failed", result.usage);
+			});
+			const run = assessEvidenceSemantics(ctx, evidenceInput);
+			if (code === "aborted") {
+				await expect(run).rejects.toMatchObject({
+					code,
+					usage: { totalTokens: 60 },
+				});
+			} else {
+				await expect(run).resolves.toMatchObject({
+					assessment: { decision: "uncertain" },
+					usage: { totalTokens: 60 },
+				});
+			}
+		},
+	);
+
+	it("leaves uncertain chat and OMP evidence at one call each", async () => {
+		const payload = {
+			decision: "uncertain",
+			confidence: 0.5,
+			issues: ["uncertain"],
+		};
+		const streamSimple = vi.fn(() => ({
+			result: async () =>
+				assistantMessage("submit_evidence_semantic_assessment", payload),
+		}));
+		const runEphemeralTurn = vi.fn(async () => ({
+			replyText: JSON.stringify(payload),
+		}));
+		for (const ctx of [
+			context({
+				model: { id: "chat", provider: "test" },
+				modelRegistry: { streamSimple },
+			}),
+			context({ runEphemeralTurn }),
+		]) {
+			const run = await assessEvidenceSemantics(ctx, evidenceInput);
+			expect(run.assessment.decision).toBe("uncertain");
+		}
+		expect(streamSimple).toHaveBeenCalledTimes(1);
+		expect(runEphemeralTurn).toHaveBeenCalledTimes(1);
 	});
 
 	it("rejects malformed native outputs instead of falling back to lexical rules", async () => {

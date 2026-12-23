@@ -1262,6 +1262,109 @@ describe("registered task tools", () => {
 		expect(store.getState().tasks.T1?.currentStep).toBe("Run package dry-run");
 	});
 
+	it("explains semantic evidence rejections and persists only the supported recheck for replay", async () => {
+		const { tools, entries, ctx, store } = createHarness();
+		await execute(
+			requireTool(tools, "task_plan"),
+			{
+				title: "Evidence recheck",
+				objective: "Verify the test result",
+				acceptance_criteria: ["Tests passed"],
+				plan_steps: [
+					{
+						text: "Run the test suite",
+						expectedOutput: "Test report",
+						evidenceRequired: true,
+					},
+				],
+			},
+			ctx,
+		);
+		const evidence = requireTool(tools, "task_evidence");
+		const params = {
+			task_id: "T1",
+			type: "test",
+			level: "unit_test",
+			passed: "true",
+			summary: "private claim",
+			references: ["private report"],
+			step_ids: ["T1-S1"],
+			quality: {
+				source: "vitest",
+				reproducible: true,
+				verifier: "tool",
+				artifactRefs: ["private report"],
+				observedOutput: "private observation",
+			},
+		};
+		const ompRejection = await execute(evidence, params, {
+			...ctx,
+			modelRegistry: {},
+			runEphemeralTurn: async () => ({
+				replyText: JSON.stringify({
+					decision: "unsupported",
+					confidence: 0.9,
+					issues: ["contradictory_result"],
+				}),
+			}),
+		});
+		expect(ompRejection.content[0]?.text.split("\n")[0]).toContain(
+			"contradictory_result",
+		);
+		const probabilities = [0.5, 0.5, 0.05, 0.5, 0.7];
+		const classify = vi.fn(async () => ({
+			provider: "test",
+			model: "semantic-fixture",
+			timestamp: Date.now(),
+			stopReason: "stop" as const,
+			usage: fakeUsage,
+			answers: {
+				passing_evidence_supported: {
+					type: "bool" as const,
+					probability: probabilities.shift() ?? Number.NaN,
+				},
+			},
+		}));
+		ctx.modelRegistry = { ...ctx.modelRegistry, classify };
+		for (const [decision, attempts] of [
+			["uncertain", 2],
+			["unsupported", 1],
+		] as const) {
+			const rejected = await execute(evidence, params, ctx);
+			expect(rejected.isError).toBe(true);
+			const diagnostic = rejected.content[0]?.text.split("\n")[0];
+			expect(diagnostic).toContain(decision);
+			expect(diagnostic).toMatch(/observ.*claim/i);
+			expect(diagnostic).not.toMatch(/missing_observation|private/);
+			expect(rejected.usage?.totalTokens).toBe(
+				attempts * fakeUsage.totalTokens,
+			);
+			expect(entries).toHaveLength(1);
+			expect(store.getState().tasks.T1?.evidence).toHaveLength(0);
+		}
+		const accepted = await execute(evidence, params, ctx);
+		expect(accepted.content[0]?.text).toContain("Recorded evidence E1");
+		expect(accepted.usage?.totalTokens).toBe(2 * fakeUsage.totalTokens);
+		expect(entries).toHaveLength(2);
+		expect(entries[1]).toMatchObject({
+			type: "task.evidence_added",
+			version: 2,
+			semanticAssessment: {
+				decision: "supported",
+				confidence: 0.7,
+				provenance: { promptVersion: expect.stringContaining("recheck") },
+			},
+		});
+		await execute(evidence, params, ctx);
+		const replayed = createTaskRuntimeStore();
+		replayed.replay(ctx.sessionManager.getBranch());
+		expect(replayed.getState().tasks.T1?.evidence).toHaveLength(1);
+		expect(replayed.getState().tasks.T1?.evidence).toEqual(
+			store.getState().tasks.T1?.evidence,
+		);
+		expect(classify).toHaveBeenCalledTimes(5);
+	});
+
 	it("does not consume evidence IDs when state changes during assessment", async () => {
 		const fixture = fakeSemanticRuntime();
 		const classify = fixture.modelRegistry?.classify;

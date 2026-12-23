@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- Added one focused follow-up on the same Pi classifier for uncertain passing evidence, without rerunning the work. Unsupported evidence is not retried; only valid support at or above 0.70 passes. Failed or inconclusive rechecks leave evidence unrecorded.
 - Added a one-time isolated re-assessment for plan steps rejected only by classifier confidence below 0.70, including all five judgment values and confidences in semantic rejection diagnostics and optional persisted recheck provenance.
 
 ### Changed

@@ -691,8 +691,10 @@ Behavior:
 
 - validates deterministic evidence quality, text budgets, traceability, reproducibility, required artifacts, and observed output before any model call,
 - for `passed: true`, assesses whether the complete record contains a concrete observed result supporting the claim; commands, references, optimistic wording, and future expectations alone are not proof,
-- persists a validated semantic decision in the version 2 evidence event and returns native model usage when available,
-- rejects unsupported, uncertain, malformed, unavailable, failed, or aborted passing assessments without persistence; non-passing evidence does not require semantic inference,
+- only after a valid `uncertain` Pi classifier decision, asks the same classifier once to distinguish the claim from the observation and assess their connection using the same untrusted record; no command is rerun and no other assessor handles this follow-up,
+- leaves initial support, `unsupported` (including `missing_observation`), chat and OMP decisions alone. A failed, malformed or mismatched recheck preserves the original rejection. A valid second decision replaces the first, but only `supported` at confidence ≥ 0.70 passes,
+- persists the deciding prompt version, matching provider, model and input hash in the version 2 evidence assessment. Replay needs no new fields or model calls. Returns reported usage across both attempts and propagates cancellation,
+- rejects unsupported, still uncertain, malformed, unavailable, failed, or aborted passing assessments without persistence or evidence ID allocation. Semantic errors distinguish uncertainty from insufficient support without quoting evidence. Non-passing evidence does not require semantic inference,
 - links evidence to explicit step IDs when provided,
 - exposes and enforces limits of 500 characters for `summary`, 1,000 for `quality.observedOutput`, and 300 for each reference, artifact reference, source, or command,
 - returns command/test/dogfood retry templates that preserve valid supplied values and replace missing or over-limit values with explicit caller-supplied placeholders rather than truncation,

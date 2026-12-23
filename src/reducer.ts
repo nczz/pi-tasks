@@ -1653,8 +1653,15 @@ function validateEvidenceSemanticAssessment(
 		assessment.decision !== "supported" ||
 		assessment.confidence < MIN_SEMANTIC_CONFIDENCE
 	) {
+		const reason =
+			assessment.decision === "unsupported"
+				? "unsupported: the observed result does not establish the passing claim"
+				: "uncertain: could not determine whether the observed result supports the passing claim";
+		const details = assessment.issues.filter(
+			(issue) => issue !== "missing_observation" && issue !== "uncertain",
+		);
 		throw new TaskTransitionError(
-			`Passing evidence failed semantic assessment: ${assessment.issues.join("; ") || assessment.decision}`,
+			`Passing evidence failed semantic assessment: ${[reason, ...details].join("; ")}`,
 		);
 	}
 }

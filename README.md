@@ -199,9 +199,16 @@ history.
 A plan step rejected solely because the minimum of its five judgment
 confidences is below 0.70 gets one isolated re-assessment of that step alone.
 The 0.70 threshold is unchanged, substantive rejections are not retried, and a
-still-low second assessment fails closed. Semantic rejection diagnostics list
+still-low second assessment fails closed. Plan rejection diagnostics list
 all five judgment values with confidences. Recheck provenance is optional, so
 older version 2 histories replay unchanged.
+
+If the Pi classifier is uncertain about passing `task_evidence`, it gets one
+more question: does the observed result support the claim? It sees the same
+record and does not rerun your command or tests. Only support at or above 0.70
+passes. Continued uncertainty, insufficient support, or a failed or invalid
+follow-up leaves the evidence unrecorded. Clear decisions and Pi chat or Oh My
+Pi assessments do not get this extra call.
 
 Semantic calls consume model tokens and can add latency. Pi classifier/chat calls
 send only the assessment payload. Oh My Pi ephemeral turns may include the
