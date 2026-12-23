@@ -21,6 +21,12 @@ import type {
 export const SEMANTIC_PROMPT_VERSION = "2026-10-29.v1";
 export const MIN_SEMANTIC_CONFIDENCE = 0.7;
 
+const SEMANTIC_ASSESSMENT_STRATEGIES = new Set<string>([
+	"pi_classifier",
+	"pi_chat",
+	"omp_ephemeral",
+]);
+const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/;
 const PLAN_RESPONSE_TOOL = "submit_plan_semantic_assessment";
 const EVIDENCE_RESPONSE_TOOL = "submit_evidence_semantic_assessment";
 const MAX_SEMANTIC_OUTPUT_TOKENS = 3_000;
@@ -50,6 +56,52 @@ export interface PlanAssessmentInput {
 	objective: string;
 	acceptanceCriteria: string[];
 	steps: TaskStepInput[];
+}
+
+export interface PlanSemanticAssessmentOptions {
+	recheckLowConfidence?: boolean;
+}
+
+export type SemanticProvenanceProblem = "invalid" | "unsupported_version";
+
+export function semanticProvenanceProblem(
+	provenance: unknown,
+): SemanticProvenanceProblem | undefined {
+	if (
+		!provenance ||
+		typeof provenance !== "object" ||
+		Array.isArray(provenance)
+	) {
+		return "invalid";
+	}
+	const value = provenance as Record<string, unknown>;
+	if (value.version !== SEMANTIC_ASSESSMENT_VERSION) {
+		return "unsupported_version";
+	}
+	if (
+		typeof value.strategy !== "string" ||
+		!SEMANTIC_ASSESSMENT_STRATEGIES.has(value.strategy) ||
+		typeof value.provider !== "string" ||
+		!value.provider.trim() ||
+		typeof value.model !== "string" ||
+		!value.model.trim() ||
+		typeof value.promptVersion !== "string" ||
+		!value.promptVersion.trim() ||
+		typeof value.inputHash !== "string" ||
+		!SHA256_HEX_PATTERN.test(value.inputHash) ||
+		typeof value.assessedAt !== "string" ||
+		!isIsoTimestamp(value.assessedAt)
+	) {
+		return "invalid";
+	}
+	return undefined;
+}
+
+function isIsoTimestamp(value: string): boolean {
+	const timestamp = Date.parse(value);
+	return (
+		Number.isFinite(timestamp) && new Date(timestamp).toISOString() === value
+	);
 }
 
 export interface EvidenceAssessmentInput {
@@ -121,12 +173,16 @@ export async function assessPlanSemantics(
 	ctx: ExtensionContext,
 	input: PlanAssessmentInput,
 	signal?: AbortSignal,
+	options: PlanSemanticAssessmentOptions = {},
 ): Promise<AssessmentRun<PlanSemanticAssessment>> {
 	assertNotAborted(signal ?? ctx.signal);
 	const initial = await assessPlanSemanticsOnce(ctx, input, signal);
-	const recheckIndices = initial.assessment.steps
-		.filter(isLowConfidenceOnlyRejection)
-		.map((step) => step.index);
+	const recheckIndices =
+		options.recheckLowConfidence === false
+			? []
+			: initial.assessment.steps
+					.filter(isLowConfidenceOnlyRejection)
+					.map((step) => step.index);
 	if (recheckIndices.length === 0) return initial;
 
 	const requestSignal = signal ?? ctx.signal;
@@ -151,11 +207,19 @@ export async function assessPlanSemantics(
 			if (error.code === "aborted") {
 				throw new SemanticAssessmentError("aborted", error.message, usage);
 			}
+			assertNotAborted(requestSignal, usage);
 			// A failed optional recheck leaves the original fail-closed rejection intact.
 			continue;
 		}
 		usage = mergeUsage(usage, recheck.usage);
 		assertNotAborted(requestSignal, usage);
+		const recheckProvenance = recheck.assessment.provenance;
+		if (
+			semanticProvenanceProblem(recheckProvenance) !== undefined ||
+			recheckProvenance.inputHash !== hashPlanAssessmentInput(isolatedInput)
+		) {
+			continue;
+		}
 		const recheckedStep = recheck.assessment.steps[0];
 		if (!recheckedStep) {
 			throw new Error("Isolated semantic recheck returned no step assessment");
@@ -178,9 +242,10 @@ function isLowConfidenceOnlyRejection(step: StepSemanticAssessment): boolean {
 		step.decision === "rejected" &&
 		step.confidence < MIN_SEMANTIC_CONFIDENCE &&
 		step.specific.value &&
-		step.actionCount.value !== "unclear" &&
-		step.outputCount.value !== "unclear" &&
-		step.verificationCount.value !== "unclear"
+		step.actionCount.value === "one" &&
+		step.outputCount.value === "one" &&
+		step.verificationCount.value === "one" &&
+		!step.hiddenSubtasks.value
 	);
 }
 
@@ -845,10 +910,21 @@ export function planStepSemanticIssues(
 		issues.push("step contains hidden subtasks");
 	if (assessment.confidence < MIN_SEMANTIC_CONFIDENCE) {
 		issues.push(
-			`semantic assessment confidence ${assessment.confidence.toFixed(2)} is below ${MIN_SEMANTIC_CONFIDENCE.toFixed(2)}; judgments: ${formatStepJudgmentDiagnostics(assessment)}`,
+			`semantic assessment confidence ${formatSemanticConfidence(assessment.confidence)} is below ${MIN_SEMANTIC_CONFIDENCE.toFixed(2)}; judgments: ${formatStepJudgmentDiagnostics(assessment)}`,
 		);
 	}
 	return issues;
+}
+
+function formatSemanticConfidence(value: number): string {
+	const rounded = value.toFixed(2);
+	if (
+		value < MIN_SEMANTIC_CONFIDENCE &&
+		Number(rounded) >= MIN_SEMANTIC_CONFIDENCE
+	) {
+		return String(value);
+	}
+	return rounded;
 }
 
 export function formatStepJudgmentDiagnostics(
@@ -871,7 +947,7 @@ export function formatStepJudgmentDiagnostics(
 	return judgments
 		.map(
 			([name, judgment]) =>
-				`${name}=${String(judgment.value)} (${judgment.confidence.toFixed(2)})`,
+				`${name}=${String(judgment.value)} (${formatSemanticConfidence(judgment.confidence)})`,
 		)
 		.join(", ");
 }

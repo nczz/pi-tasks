@@ -10,7 +10,6 @@ import {
 	MAX_EVIDENCE_SUMMARY_LENGTH,
 	type PlanQuality,
 	type PlanSemanticAssessment,
-	SEMANTIC_ASSESSMENT_VERSION,
 	type StepSemanticAssessment,
 	type Task,
 	type TaskEvent,
@@ -29,15 +28,11 @@ import {
 	MIN_SEMANTIC_CONFIDENCE,
 	type PlanAssessmentInput,
 	planStepSemanticIssues,
+	semanticProvenanceProblem,
 } from "./semantic-assessment.ts";
 import { snapshotStateIssue } from "./snapshot-validation.ts";
 
 const TERMINAL_STATUSES: TaskStatus[] = ["done", "cancelled"];
-const SEMANTIC_ASSESSMENT_STRATEGIES = new Set([
-	"pi_classifier",
-	"pi_chat",
-	"omp_ephemeral",
-]);
 const EVIDENCE_SEMANTIC_ISSUES = new Set([
 	"missing_observation",
 	"hedged_claim",
@@ -45,7 +40,6 @@ const EVIDENCE_SEMANTIC_ISSUES = new Set([
 	"contradictory_result",
 	"uncertain",
 ]);
-const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/;
 
 export type TaskTransitionErrorCode =
 	| "scope_activity_required"
@@ -1666,42 +1660,15 @@ function validateEvidenceSemanticAssessment(
 }
 
 function validateSemanticProvenance(provenance: unknown, label: string): void {
-	if (
-		!provenance ||
-		typeof provenance !== "object" ||
-		Array.isArray(provenance)
-	) {
-		throw new TaskTransitionError(`${label} provenance is invalid`);
-	}
-	const value = provenance as Record<string, unknown>;
-	if (value.version !== SEMANTIC_ASSESSMENT_VERSION) {
+	const problem = semanticProvenanceProblem(provenance);
+	if (!problem) return;
+	if (problem === "unsupported_version") {
+		const value = provenance as Record<string, unknown>;
 		throw new TaskTransitionError(
 			`Unsupported semantic assessment version: ${String(value.version)}`,
 		);
 	}
-	if (
-		typeof value.strategy !== "string" ||
-		!SEMANTIC_ASSESSMENT_STRATEGIES.has(value.strategy) ||
-		typeof value.provider !== "string" ||
-		!value.provider.trim() ||
-		typeof value.model !== "string" ||
-		!value.model.trim() ||
-		typeof value.promptVersion !== "string" ||
-		!value.promptVersion.trim() ||
-		typeof value.inputHash !== "string" ||
-		!SHA256_HEX_PATTERN.test(value.inputHash) ||
-		typeof value.assessedAt !== "string" ||
-		!isIsoTimestamp(value.assessedAt)
-	) {
-		throw new TaskTransitionError(`${label} provenance is invalid`);
-	}
-}
-
-function isIsoTimestamp(value: string): boolean {
-	const timestamp = Date.parse(value);
-	return (
-		Number.isFinite(timestamp) && new Date(timestamp).toISOString() === value
-	);
+	throw new TaskTransitionError(`${label} provenance is invalid`);
 }
 
 function isSemanticCountChoice(

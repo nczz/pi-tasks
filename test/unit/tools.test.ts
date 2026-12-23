@@ -229,7 +229,7 @@ describe("registered task tools", () => {
 				acceptance_criteria: ["Retried step is persisted"],
 				plan_steps: [
 					{
-						text: "Inspect /home/dima/dev/pi-tasks/src/model.ts",
+						text: "Inspect src/model.ts",
 						expectedOutput: "One model.ts inspection",
 						allowedActions: ["read src/model.ts"],
 					},
@@ -308,7 +308,7 @@ describe("registered task tools", () => {
 				acceptance_criteria: ["Rejection lists every judgment"],
 				plan_steps: [
 					{
-						text: "Inspect /home/dima/dev/pi-tasks/src/model.ts",
+						text: "Inspect src/model.ts",
 						expectedOutput: "One model.ts inspection",
 					},
 				],
