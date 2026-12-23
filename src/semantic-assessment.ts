@@ -5,6 +5,7 @@ import {
 	type PlanSemanticAssessment,
 	SEMANTIC_ASSESSMENT_VERSION,
 	type SemanticAssessmentProvenance,
+	type SemanticAssessmentStrategy,
 	type SemanticBooleanJudgment,
 	type SemanticChoiceJudgment,
 	type StepSemanticAssessment,
@@ -201,7 +202,12 @@ export async function assessPlanSemantics(
 		};
 		let recheck: AssessmentRun<PlanSemanticAssessment>;
 		try {
-			recheck = await assessPlanSemanticsOnce(ctx, isolatedInput, signal);
+			recheck = await assessPlanSemanticsOnce(
+				ctx,
+				isolatedInput,
+				requestSignal,
+				initial.assessment.provenance.strategy,
+			);
 		} catch (error) {
 			if (!(error instanceof SemanticAssessmentError)) throw error;
 			usage = mergeUsage(usage, error.usage);
@@ -254,6 +260,7 @@ async function assessPlanSemanticsOnce(
 	ctx: ExtensionContext,
 	input: PlanAssessmentInput,
 	signal?: AbortSignal,
+	onlyStrategy?: SemanticAssessmentStrategy,
 ): Promise<AssessmentRun<PlanSemanticAssessment>> {
 	assertNotAborted(signal ?? ctx.signal);
 	const requestSignal = signal ?? ctx.signal;
@@ -261,9 +268,29 @@ async function assessPlanSemanticsOnce(
 	let accumulatedUsage: ModelUsage | undefined;
 	const registry = ctx.modelRegistry;
 
-	if (registry?.getAvailableOfType && registry.classify) {
+	function recordFailure(assessor: string, error: unknown): void {
+		if (error instanceof SemanticAssessmentError) {
+			accumulatedUsage = mergeUsage(accumulatedUsage, error.usage);
+			if (error.code === "aborted") {
+				throw new SemanticAssessmentError(
+					"aborted",
+					error.message,
+					accumulatedUsage,
+				);
+			}
+		}
+		assertNotAborted(requestSignal, accumulatedUsage);
+		failures.push(`${assessor} failed: ${errorMessage(error)}`);
+	}
+
+	if (
+		(onlyStrategy === undefined || onlyStrategy === "pi_classifier") &&
+		registry?.getAvailableOfType &&
+		registry.classify
+	) {
 		try {
 			const models = await registry.getAvailableOfType("classifier");
+			assertNotAborted(requestSignal);
 			const classifier = models[0];
 			if (classifier) {
 				const result = await registry.classify(
@@ -275,11 +302,11 @@ async function assessPlanSemanticsOnce(
 					},
 				);
 				accumulatedUsage = mergeUsage(accumulatedUsage, result.usage);
+				assertNotAborted(requestSignal);
 				if (result.stopReason === "aborted") {
 					throw new SemanticAssessmentError(
 						"aborted",
 						"Semantic plan assessment was aborted",
-						accumulatedUsage,
 					);
 				}
 				if (result.stopReason === "stop") {
@@ -307,18 +334,15 @@ async function assessPlanSemanticsOnce(
 				);
 			}
 		} catch (error) {
-			if (
-				error instanceof SemanticAssessmentError &&
-				error.code === "aborted"
-			) {
-				throw error;
-			}
-			assertNotAborted(requestSignal, accumulatedUsage);
-			failures.push(`Pi classifier failed: ${errorMessage(error)}`);
+			recordFailure("Pi classifier", error);
 		}
 	}
 
-	if (registry?.streamSimple && ctx.model) {
+	if (
+		(onlyStrategy === undefined || onlyStrategy === "pi_chat") &&
+		registry?.streamSimple &&
+		ctx.model
+	) {
 		try {
 			const message = await registry
 				.streamSimple(
@@ -337,11 +361,11 @@ async function assessPlanSemanticsOnce(
 				)
 				.result();
 			accumulatedUsage = mergeUsage(accumulatedUsage, message.usage);
+			assertNotAborted(requestSignal);
 			if (message.stopReason === "aborted") {
 				throw new SemanticAssessmentError(
 					"aborted",
 					"Semantic plan assessment was aborted",
-					accumulatedUsage,
 				);
 			}
 			if (message.stopReason === "error") {
@@ -366,18 +390,14 @@ async function assessPlanSemanticsOnce(
 				...(accumulatedUsage ? { usage: accumulatedUsage } : {}),
 			};
 		} catch (error) {
-			if (
-				error instanceof SemanticAssessmentError &&
-				error.code === "aborted"
-			) {
-				throw error;
-			}
-			assertNotAborted(requestSignal, accumulatedUsage);
-			failures.push(`Pi chat assessment failed: ${errorMessage(error)}`);
+			recordFailure("Pi chat assessment", error);
 		}
 	}
 
-	if (ctx.runEphemeralTurn) {
+	if (
+		(onlyStrategy === undefined || onlyStrategy === "omp_ephemeral") &&
+		ctx.runEphemeralTurn
+	) {
 		try {
 			const result = await ctx.runEphemeralTurn({
 				promptText: `${PLAN_SEMANTIC_SYSTEM_PROMPT}\n\n${planUserPrompt(input)}\n\nReturn one JSON object matching the requested schema. Do not wrap it in Markdown.`,
@@ -385,6 +405,7 @@ async function assessPlanSemanticsOnce(
 				maxContextBytes: MAX_OMP_CONTEXT_BYTES,
 				...(requestSignal ? { signal: requestSignal } : {}),
 			});
+			assertNotAborted(requestSignal);
 			const rawSteps = parsePlanResponse(
 				parseJsonObject(result.replyText),
 				input.steps.length,
@@ -403,8 +424,7 @@ async function assessPlanSemanticsOnce(
 				...(accumulatedUsage ? { usage: accumulatedUsage } : {}),
 			};
 		} catch (error) {
-			assertNotAborted(requestSignal, accumulatedUsage);
-			failures.push(`OMP ephemeral assessment failed: ${errorMessage(error)}`);
+			recordFailure("OMP ephemeral assessment", error);
 		}
 	}
 
@@ -1342,8 +1362,14 @@ function mergeUsage(
 		output: left.output + right.output,
 		cacheRead: left.cacheRead + right.cacheRead,
 		cacheWrite: left.cacheWrite + right.cacheWrite,
+		...(left.cacheWrite1h !== undefined || right.cacheWrite1h !== undefined
+			? { cacheWrite1h: (left.cacheWrite1h ?? 0) + (right.cacheWrite1h ?? 0) }
+			: {}),
 		...(left.reasoning !== undefined || right.reasoning !== undefined
 			? { reasoning: (left.reasoning ?? 0) + (right.reasoning ?? 0) }
+			: {}),
+		...(left.imageOutput !== undefined || right.imageOutput !== undefined
+			? { imageOutput: (left.imageOutput ?? 0) + (right.imageOutput ?? 0) }
 			: {}),
 		totalTokens: left.totalTokens + right.totalTokens,
 		cost: {
@@ -1352,6 +1378,9 @@ function mergeUsage(
 			cacheRead: left.cost.cacheRead + right.cost.cacheRead,
 			cacheWrite: left.cost.cacheWrite + right.cost.cacheWrite,
 			total: left.cost.total + right.cost.total,
+			totalFromProvider:
+				left.cost.totalFromProvider === true &&
+				right.cost.totalFromProvider === true,
 		},
 	};
 }

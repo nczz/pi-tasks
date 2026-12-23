@@ -133,12 +133,12 @@ function evidenceClassifier(
 	return { ctx, calls: classify.mock.calls, streamSimple, runEphemeralTurn };
 }
 
-function planPayload() {
+function planPayload(specificConfidence = 0.96) {
 	return {
 		steps: [
 			{
 				index: 0,
-				specific: { value: true, confidence: 0.96 },
+				specific: { value: true, confidence: specificConfidence },
 				actionCount: { value: "one", confidence: 0.94 },
 				outputCount: { value: "one", confidence: 0.94 },
 				verificationCount: { value: "one", confidence: 0.94 },
@@ -316,6 +316,28 @@ describe("native semantic assessment", () => {
 		expect(run.usage?.totalTokens).toBe(60);
 		expect(run.usage?.cost.total).toBeCloseTo(0.0006, 8);
 	});
+
+	it.each([true, false])(
+		"merges native token splits and preserves provider totals only when both report them (%s)",
+		async (bothReported) => {
+			const { ctx } = evidenceClassifier([0.5, 0.9], (result, call) => {
+				const reported = usage(20 * call);
+				if (call === 1 || bothReported) reported.cost.totalFromProvider = true;
+				reported.reasoning = call;
+				if (call === 1) reported.cacheWrite1h = 5;
+				else reported.imageOutput = 2;
+				result.usage = reported;
+			});
+			const run = await assessEvidenceSemantics(ctx, evidenceInput);
+			expect(run.usage).toMatchObject({
+				totalTokens: 60,
+				cacheWrite1h: 5,
+				reasoning: 3,
+				imageOutput: 2,
+				cost: { totalFromProvider: bothReported },
+			});
+		},
+	);
 
 	it.each([
 		[[0.5, 0.5], "uncertain"],
@@ -794,66 +816,142 @@ describe("native semantic assessment", () => {
 		expect(confidenceIssue).toContain("hiddenSubtasks=false (0.96)");
 	});
 
-	it("keeps the original low-confidence rejection when the isolated recheck fails", async () => {
-		let calls = 0;
-		const result = await assessPlanSemantics(
-			context({
-				model: { id: "current", provider: "test-provider" },
-				modelRegistry: {
-					getAvailableOfType: async () => [
-						{
-							id: "semantic",
-							provider: "test-provider",
-							type: "classifier" as const,
-						},
-					],
-					classify: async (_model, classifierContext) => {
-						calls += 1;
-						if (calls > 1) {
+	it.each(["error", "malformed", "provider_error", "aborted"] as const)(
+		"counts classifier plan recheck usage once without falling back to chat on %s",
+		async (failure) => {
+			const streamSimple = vi.fn(() => ({
+				result: async () =>
+					assistantMessage("submit_plan_semantic_assessment", planPayload()),
+			}));
+			let calls = 0;
+			const run = assessPlanSemantics(
+				context({
+					model: { id: "test-chat", provider: "test-provider" },
+					modelRegistry: {
+						getAvailableOfType: async () => [
+							{ id: "semantic", provider: "test-provider", type: "classifier" },
+						],
+						classify: async (_model, classifierContext) => {
+							calls += 1;
+							if (calls !== 1 && failure === "provider_error") {
+								throw new SemanticAssessmentError(failure, "failed", usage(10));
+							}
+							const answers = planAnswers(
+								Object.keys(classifierContext.questions),
+							);
+							answers.step_0_specific = { type: "bool", probability: 0.55 };
 							return {
 								provider: "test-provider",
 								model: "semantic",
-								answers: {},
-								usage: usage(10),
-								stopReason: "error" as const,
-								errorMessage: "classifier unavailable",
-								timestamp: Date.parse("2026-10-29T00:00:00.000Z"),
+								answers: calls === 1 ? answers : {},
+								usage: usage(calls === 1 ? 20 : 10),
+								stopReason:
+									calls > 1 && (failure === "aborted" || failure === "error")
+										? failure
+										: "stop",
+								timestamp: Date.now(),
 							};
-						}
-						const answers = planAnswers(
-							Object.keys(classifierContext.questions),
-						);
-						const low = answers.step_0_output_count;
-						if (low?.type === "choice") {
-							answers.step_0_output_count = {
-								...low,
-								confidence: 0.55,
-								probabilities: {
-									one: 0.55,
-									multiple: 0.2,
-									unclear: 0.25,
-								},
-							};
-						}
-						return {
-							provider: "test-provider",
-							model: "semantic",
-							answers,
-							usage: usage(20),
-							stopReason: "stop" as const,
-							timestamp: Date.parse("2026-10-29T00:00:00.000Z"),
-						};
+						},
+						streamSimple,
 					},
-				},
-			}),
-			planInput,
-		);
+				}),
+				planInput,
+			);
+			if (failure === "aborted") {
+				await expect(run).rejects.toMatchObject({
+					code: "aborted",
+					usage: { totalTokens: 30 },
+				});
+			} else {
+				const result = await run;
+				expect(result.assessment.steps[0]?.decision).toBe("rejected");
+				expect(result.assessment.steps[0]?.confidence).toBeCloseTo(0.55);
+				expect(result.assessment.steps[0]?.recheck).toBeUndefined();
+				expect(result.usage?.totalTokens).toBe(30);
+			}
+			expect(calls).toBe(2);
+			expect(streamSimple).not.toHaveBeenCalled();
+		},
+	);
 
-		expect(calls).toBe(2);
-		expect(result.assessment.steps[0]?.decision).toBe("rejected");
-		expect(result.assessment.steps[0]?.confidence).toBeCloseTo(0.55);
-		expect(result.assessment.steps[0]?.recheck).toBeUndefined();
-		expect(result.usage?.totalTokens).toBe(30);
+	it.each(["provider_error", "aborted"] as const)(
+		"keeps initial classifier fallback but only rechecks chat and counts thrown %s usage",
+		async (code) => {
+			const classify = vi.fn(async () => {
+				throw new SemanticAssessmentError(
+					"provider_error",
+					"failed",
+					usage(20),
+				);
+			});
+			const chatResult = vi
+				.fn<() => Promise<AssistantMessage>>()
+				.mockResolvedValueOnce(
+					assistantMessage(
+						"submit_plan_semantic_assessment",
+						planPayload(0.55),
+					),
+				)
+				.mockRejectedValueOnce(
+					new SemanticAssessmentError(code, "failed", usage(10)),
+				);
+			const runEphemeralTurn = vi.fn(async () => ({
+				replyText: JSON.stringify(planPayload()),
+			}));
+			const run = assessPlanSemantics(
+				context({
+					model: { id: "test-chat", provider: "test-provider" },
+					modelRegistry: {
+						getAvailableOfType: async () => [
+							{ id: "semantic", provider: "test-provider", type: "classifier" },
+						],
+						classify,
+						streamSimple: () => ({ result: chatResult }),
+					},
+					runEphemeralTurn,
+				}),
+				planInput,
+			);
+			if (code === "aborted") {
+				await expect(run).rejects.toMatchObject({
+					code,
+					usage: { totalTokens: 70 },
+				});
+			} else {
+				const result = await run;
+				expect(result.assessment.provenance.strategy).toBe("pi_chat");
+				expect(result.assessment.steps[0]?.decision).toBe("rejected");
+				expect(result.assessment.steps[0]?.recheck).toBeUndefined();
+				expect(result.usage?.totalTokens).toBe(70);
+			}
+			expect(classify).toHaveBeenCalledTimes(1);
+			expect(chatResult).toHaveBeenCalledTimes(2);
+			expect(runEphemeralTurn).not.toHaveBeenCalled();
+		},
+	);
+
+	it("rechecks only OMP after initial chat failure and counts both thrown usages", async () => {
+		const chatResult = vi.fn(async () => {
+			throw new SemanticAssessmentError("provider_error", "failed", usage(20));
+		});
+		const runEphemeralTurn = vi
+			.fn<NonNullable<ExtensionContext["runEphemeralTurn"]>>()
+			.mockResolvedValueOnce({ replyText: JSON.stringify(planPayload(0.55)) })
+			.mockRejectedValueOnce(
+				new SemanticAssessmentError("aborted", "cancelled", usage(10)),
+			);
+		await expect(
+			assessPlanSemantics(
+				context({
+					model: { id: "test-chat", provider: "test-provider" },
+					modelRegistry: { streamSimple: () => ({ result: chatResult }) },
+					runEphemeralTurn,
+				}),
+				planInput,
+			),
+		).rejects.toMatchObject({ code: "aborted", usage: { totalTokens: 30 } });
+		expect(chatResult).toHaveBeenCalledTimes(1);
+		expect(runEphemeralTurn).toHaveBeenCalledTimes(2);
 	});
 
 	it("propagates cancellation during the isolated recheck", async () => {
@@ -905,8 +1003,9 @@ describe("native semantic assessment", () => {
 				planInput,
 				controller.signal,
 			),
-		).rejects.toMatchObject<Partial<SemanticAssessmentError>>({
+		).rejects.toMatchObject({
 			code: "aborted",
+			usage: { totalTokens: 40 },
 		});
 		expect(calls).toBe(2);
 	});
@@ -1091,7 +1190,7 @@ describe("native semantic assessment", () => {
 				planInput,
 				controller.signal,
 			),
-		).rejects.toMatchObject<Partial<SemanticAssessmentError>>({
+		).rejects.toMatchObject({
 			code: "aborted",
 			usage: { totalTokens: 40 },
 		});
