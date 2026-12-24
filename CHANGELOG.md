@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-24
+
 ### Added
 - Added deterministic per-step evidence contracts that reduce verification context to a stable claim, required observation, linked criteria, and verification hints.
 - Added typed passing-evidence judgments for actual observation, source traceability, claim support, and contradiction absence. Pi classifier assessments recheck only low-confidence axes once on the same model boundary; unsupported evidence is never retried.
