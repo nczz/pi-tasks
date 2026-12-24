@@ -8,7 +8,10 @@ import {
 	type TaskStatus,
 	type TaskStep,
 } from "./model.ts";
-import { hasBlockingFailedEvidence } from "./reducer.ts";
+import {
+	getStepEvidenceContract,
+	hasBlockingFailedEvidence,
+} from "./reducer.ts";
 
 const STATUS_ORDER: TaskStatus[] = [
 	"active",
@@ -166,6 +169,12 @@ export function formatTaskFocus(state: TaskState): string {
 		);
 		if (step.parentStepId) lines.push(`Parent step: ${step.parentStepId}`);
 		lines.push(`Expected output: ${compactDetail(step.expectedOutput)}`);
+		const evidenceContract = getStepEvidenceContract(step);
+		lines.push(`Evidence slot: ${evidenceContract.id}`);
+		lines.push(`Claim: ${compactDetail(evidenceContract.claim)}`);
+		lines.push(
+			`Observation required: ${compactDetail(evidenceContract.observationRequirement)}`,
+		);
 		lines.push(
 			`Evidence: ${step.evidenceIds.length ? step.evidenceIds.join(",") : "none"}${step.evidenceRequired ? " (required)" : ""}`,
 		);
@@ -255,6 +264,7 @@ export function buildTaskResume(state: TaskState): TaskResumeContext {
 					currentStepLineage: getStepLineage(task, step),
 					expectedOutput: compactDetail(step.expectedOutput),
 					evidenceRequired: step.evidenceRequired,
+					evidenceContract: structuredClone(getStepEvidenceContract(step)),
 					evidenceIds: [...step.evidenceIds],
 					criterionIds: [...step.criterionIds],
 					allowedActions: step.allowedActions.map(compactRef),
@@ -308,6 +318,13 @@ export function formatTaskResume(state: TaskState): string {
 		if (resume.expectedOutput) {
 			lines.push(`Expected output: ${resume.expectedOutput}`);
 		}
+		if (resume.evidenceContract) {
+			lines.push(`Evidence slot: ${resume.evidenceContract.id}`);
+			lines.push(`Claim: ${compactDetail(resume.evidenceContract.claim)}`);
+			lines.push(
+				`Observation required: ${compactDetail(resume.evidenceContract.observationRequirement)}`,
+			);
+		}
 		lines.push(
 			`Evidence: ${resume.evidenceIds.length ? resume.evidenceIds.join(",") : "none"}${resume.evidenceRequired ? " (required)" : ""}`,
 		);
@@ -360,6 +377,13 @@ export function formatTaskNext(state: TaskState): string {
 	);
 	if (resume.currentStepId) {
 		lines.push(`Current step lock: ${resume.currentStepId}`);
+	}
+	if (resume.evidenceContract && resume.mode === "verifying") {
+		lines.push(`Evidence slot: ${resume.evidenceContract.id}`);
+		lines.push(`Claim: ${compactDetail(resume.evidenceContract.claim)}`);
+		lines.push(
+			`Observation required: ${compactDetail(resume.evidenceContract.observationRequirement)}`,
+		);
 	}
 	if (resume.minimumParams) {
 		lines.push(`Minimum params: ${formatMinimumParams(resume.minimumParams)}`);
@@ -522,11 +546,26 @@ function getMinimumParams(
 		};
 	}
 	if (recommendedTool === "task_evidence") {
+		const contract = step ? getStepEvidenceContract(step) : undefined;
 		return {
 			task_id: task.id,
 			step_ids: step ? [step.id] : ["<current step id>"],
 			criterion_ids: step?.criterionIds ?? [],
+			type: "<verification evidence type>",
+			level: "<verification level>",
+			summary: contract
+				? `<actual observed result establishing: ${compactDetail(contract.claim)}>`
+				: "<actual observed result>",
+			passed: "<true|false|unknown>",
 			references: ["<artifact path or command>"],
+			quality: {
+				source: "<verification source>",
+				reproducible: true,
+				verifier: "<agent|tool|user|external>",
+				command: "<exact verification action>",
+				artifactRefs: ["<artifact path or command>"],
+				observedOutput: "<actual observed output>",
+			},
 		};
 	}
 	if (recommendedTool === "task_update" && step) {

@@ -6,7 +6,9 @@ export interface ModelUsage {
 	output: number;
 	cacheRead: number;
 	cacheWrite: number;
+	cacheWrite1h?: number;
 	reasoning?: number;
+	imageOutput?: number;
 	totalTokens: number;
 	cost: {
 		input: number;
@@ -14,6 +16,7 @@ export interface ModelUsage {
 		cacheRead: number;
 		cacheWrite: number;
 		total: number;
+		totalFromProvider?: boolean;
 	};
 }
 

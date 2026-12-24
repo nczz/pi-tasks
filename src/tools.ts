@@ -28,6 +28,7 @@ import type {
 } from "./pi-types.ts";
 import {
 	findDuplicateEvidence,
+	getStepEvidenceContract,
 	reduceTaskState,
 	TaskTransitionError,
 } from "./reducer.ts";
@@ -854,8 +855,9 @@ export function registerTaskTools(
 		promptGuidelines: [
 			"Use task_evidence for tests, commands, reviews, files, dogfood, or explicit user acceptance.",
 			"Smart models: record the exact observed result; do not turn failed evidence into a note or hide it from linked step/criterion lineage.",
-			"Weak models: copy task_focus IDs exactly; use passed=false for failed runs and passed=true only for observed passes.",
+			"Weak models: task_focus/task_next prebind the current evidence slot; provide only real observation fields, use passed=false for failed runs, and use passed=true only for observed passes.",
 			"Passing non-note evidence must use a verification level stronger than not_verified.",
+			"Omitted step_ids and criterion_ids resolve to the single current-step evidence contract; provide explicit IDs for any other target.",
 			"Attach criterion IDs when evidence proves specific acceptance criteria.",
 			"Attach step_ids when evidence proves specific atomic steps, especially when multiple steps share the same criterion.",
 			"When a passing rerun resolves prior linked failed evidence, set supersedes to the failed evidence IDs and link the rerun to the same step_ids/criterion_ids.",
@@ -863,21 +865,26 @@ export function registerTaskTools(
 		],
 		parameters: taskEvidenceParametersSchema(),
 		execute: async (_toolCallId, params, signal, _onUpdate, ctx) => {
+			const evidenceParams = resolveEvidenceParams(store.getState(), params);
 			const duplicate = findDuplicateEvidenceForParams(
-				store.getState().tasks[params.task_id],
-				params,
+				store.getState().tasks[evidenceParams.task_id],
+				evidenceParams,
 			);
 			if (
 				duplicate &&
-				criteriaAlreadyLinked(store.getState(), params, duplicate)
+				criteriaAlreadyLinked(store.getState(), evidenceParams, duplicate)
 			) {
 				return textResult(
-					`Evidence already recorded as ${duplicate.id} for task ${params.task_id}\n\n${formatTaskResume(store.getState())}`,
+					`Evidence already recorded as ${duplicate.id} for task ${evidenceParams.task_id}\n\n${formatTaskResume(store.getState())}`,
 					buildTaskResume(store.getState()),
 				);
 			}
-			const parsedPassed = parsePassed(params.passed);
-			const draftEvent = evidenceEvent(params, "semantic-preflight", ctx);
+			const parsedPassed = parsePassed(evidenceParams.passed);
+			const draftEvent = evidenceEvent(
+				evidenceParams,
+				"semantic-preflight",
+				ctx,
+			);
 			if (parsedPassed !== true) {
 				try {
 					reduceTaskState(store.getState(), draftEvent);
@@ -889,10 +896,10 @@ export function registerTaskTools(
 					pi,
 					store,
 					ctx,
-					evidenceEvent(params, evidenceId, ctx),
+					evidenceEvent(evidenceParams, evidenceId, ctx),
 					duplicate
-						? `Linked existing evidence ${duplicate.id} for task ${params.task_id}`
-						: `Recorded evidence ${evidenceId} for task ${params.task_id}`,
+						? `Linked existing evidence ${duplicate.id} for task ${evidenceParams.task_id}`
+						: `Recorded evidence ${evidenceId} for task ${evidenceParams.task_id}`,
 				);
 			}
 			try {
@@ -901,26 +908,30 @@ export function registerTaskTools(
 				return rejectedMutationResult(error, store.getState(), draftEvent);
 			}
 			try {
-				const input = evidenceAssessmentInput(params);
+				const input = evidenceAssessmentInput(store.getState(), evidenceParams);
 				const run = await assessEvidenceSemantics(ctx, input, signal);
 				const currentDuplicate = findDuplicateEvidenceForParams(
-					store.getState().tasks[params.task_id],
-					params,
+					store.getState().tasks[evidenceParams.task_id],
+					evidenceParams,
 				);
 				if (
 					currentDuplicate &&
-					criteriaAlreadyLinked(store.getState(), params, currentDuplicate)
+					criteriaAlreadyLinked(
+						store.getState(),
+						evidenceParams,
+						currentDuplicate,
+					)
 				) {
 					return {
 						...textResult(
-							`Evidence already recorded as ${currentDuplicate.id} for task ${params.task_id}\n\n${formatTaskResume(store.getState())}`,
+							`Evidence already recorded as ${currentDuplicate.id} for task ${evidenceParams.task_id}\n\n${formatTaskResume(store.getState())}`,
 							buildTaskResume(store.getState()),
 						),
 						...(run.usage ? { usage: run.usage } : {}),
 					};
 				}
 				const assessedDraftEvent = evidenceEvent(
-					params,
+					evidenceParams,
 					"semantic-preflight",
 					ctx,
 					run.assessment,
@@ -936,10 +947,15 @@ export function registerTaskTools(
 					);
 				}
 				const evidenceId = idGenerator.next("E");
-				const event = evidenceEvent(params, evidenceId, ctx, run.assessment);
+				const event = evidenceEvent(
+					evidenceParams,
+					evidenceId,
+					ctx,
+					run.assessment,
+				);
 				const success = currentDuplicate
-					? `Linked existing evidence ${currentDuplicate.id} for task ${params.task_id}`
-					: `Recorded evidence ${evidenceId} for task ${params.task_id}`;
+					? `Linked existing evidence ${currentDuplicate.id} for task ${evidenceParams.task_id}`
+					: `Recorded evidence ${evidenceId} for task ${evidenceParams.task_id}`;
 				return appendAndReport(
 					pi,
 					store,
@@ -1139,14 +1155,51 @@ function planStepInputs(
 	}));
 }
 
+function resolveEvidenceParams(
+	state: TaskState,
+	params: TaskEvidenceParams,
+): TaskEvidenceParams {
+	const task = state.tasks[params.task_id];
+	if (!task) return params;
+	const stepIds =
+		params.step_ids && params.step_ids.length > 0
+			? params.step_ids
+			: task.planSteps
+					.filter((step) => step.status !== "done" && step.status !== "skipped")
+					.slice(0, 1)
+					.map((step) => step.id);
+	const linkedStep =
+		stepIds.length === 1
+			? task.planSteps.find((step) => step.id === stepIds[0])
+			: undefined;
+	const criterionIds =
+		params.criterion_ids && params.criterion_ids.length > 0
+			? params.criterion_ids
+			: linkedStep?.criterionIds;
+	return {
+		...params,
+		...(stepIds.length > 0 ? { step_ids: [...stepIds] } : {}),
+		...(criterionIds && criterionIds.length > 0
+			? { criterion_ids: [...criterionIds] }
+			: {}),
+	};
+}
+
 function evidenceAssessmentInput(
+	state: TaskState,
 	params: TaskEvidenceParams,
 ): EvidenceAssessmentInput {
+	const task = state.tasks[params.task_id];
+	const linkedStep =
+		params.step_ids?.length === 1
+			? task?.planSteps.find((step) => step.id === params.step_ids?.[0])
+			: undefined;
 	return {
 		type: params.type,
 		level: params.level,
 		summary: params.summary,
 		references: params.references,
+		...(linkedStep ? { contract: getStepEvidenceContract(linkedStep) } : {}),
 		quality: params.quality,
 	};
 }
@@ -1244,7 +1297,6 @@ function rejectedMutationResult(
 				`- retry_with: ${recovery.retry_with}`,
 				`- minimum_params: ${JSON.stringify(recovery.minimum_params)}`,
 				`- do_not_retry_same_call: ${recovery.do_not_retry_same_call}`,
-				`- reason: ${recovery.reason}`,
 				...(recovery.retry_example
 					? [
 							"",

@@ -1,12 +1,14 @@
 import { createHash } from "node:crypto";
 import {
 	type EvidenceSemanticAssessment,
-	type EvidenceSemanticDecision,
+	type EvidenceSemanticJudgments,
 	type PlanSemanticAssessment,
 	SEMANTIC_ASSESSMENT_VERSION,
 	type SemanticAssessmentProvenance,
+	type SemanticAssessmentStrategy,
 	type SemanticBooleanJudgment,
 	type SemanticChoiceJudgment,
+	type StepEvidenceContract,
 	type StepSemanticAssessment,
 	type TaskStepInput,
 } from "./model.ts";
@@ -21,6 +23,15 @@ import type {
 export const SEMANTIC_PROMPT_VERSION = "2026-10-29.v1";
 export const MIN_SEMANTIC_CONFIDENCE = 0.7;
 
+const SEMANTIC_ASSESSMENT_STRATEGIES = new Set<string>([
+	"pi_classifier",
+	"pi_chat",
+	"omp_ephemeral",
+]);
+const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/;
+export const EVIDENCE_PROMPT_VERSION = "2026-12-24.evidence-contract.v1";
+export const EVIDENCE_RECHECK_PROMPT_VERSION =
+	"2026-12-24.evidence-contract-recheck.v1";
 const PLAN_RESPONSE_TOOL = "submit_plan_semantic_assessment";
 const EVIDENCE_RESPONSE_TOOL = "submit_evidence_semantic_assessment";
 const MAX_SEMANTIC_OUTPUT_TOKENS = 3_000;
@@ -40,10 +51,10 @@ For every plan step, classify specificity, independent action count, independent
 Use "unclear" instead of guessing. Confidence is epistemic certainty in the classification, from 0 to 1.`;
 
 export const EVIDENCE_SEMANTIC_SYSTEM_PROMPT = `${SEMANTIC_POLICY}
-Decide whether a claimed passing evidence record contains a specific observed result that supports the claim.
+Classify four independent properties of a claimed passing-evidence record: whether it contains an actual observation, whether that observation is traceable to its recorded source and artifacts, whether it supports the supplied evidence-contract claim, and whether it is free of a material contradiction.
 A command, reference, optimistic statement, or future expectation alone is not an observed result.
-Use the complete evidence record: a concise summary may rely on its observedOutput, command, and references.
-Reject hedged claims when the hedge substitutes for observation. Do not reject a concrete observed result merely because it also contains words such as done, completed, probably, or should.`;
+Use the complete evidence record: a concise summary may rely on its observedOutput, command, references, and evidence contract.
+Do not infer success from a nonempty field. Do not reject a concrete observed result merely because it also contains words such as done, completed, probably, or should.`;
 
 export interface PlanAssessmentInput {
 	title?: string;
@@ -52,11 +63,58 @@ export interface PlanAssessmentInput {
 	steps: TaskStepInput[];
 }
 
+export interface PlanSemanticAssessmentOptions {
+	recheckLowConfidence?: boolean;
+}
+
+export type SemanticProvenanceProblem = "invalid" | "unsupported_version";
+
+export function semanticProvenanceProblem(
+	provenance: unknown,
+): SemanticProvenanceProblem | undefined {
+	if (
+		!provenance ||
+		typeof provenance !== "object" ||
+		Array.isArray(provenance)
+	) {
+		return "invalid";
+	}
+	const value = provenance as Record<string, unknown>;
+	if (value.version !== SEMANTIC_ASSESSMENT_VERSION) {
+		return "unsupported_version";
+	}
+	if (
+		typeof value.strategy !== "string" ||
+		!SEMANTIC_ASSESSMENT_STRATEGIES.has(value.strategy) ||
+		typeof value.provider !== "string" ||
+		!value.provider.trim() ||
+		typeof value.model !== "string" ||
+		!value.model.trim() ||
+		typeof value.promptVersion !== "string" ||
+		!value.promptVersion.trim() ||
+		typeof value.inputHash !== "string" ||
+		!SHA256_HEX_PATTERN.test(value.inputHash) ||
+		typeof value.assessedAt !== "string" ||
+		!isIsoTimestamp(value.assessedAt)
+	) {
+		return "invalid";
+	}
+	return undefined;
+}
+
+function isIsoTimestamp(value: string): boolean {
+	const timestamp = Date.parse(value);
+	return (
+		Number.isFinite(timestamp) && new Date(timestamp).toISOString() === value
+	);
+}
+
 export interface EvidenceAssessmentInput {
 	type: string;
 	level: string;
 	summary: string;
 	references: string[];
+	contract?: StepEvidenceContract;
 	quality: {
 		source: string;
 		reproducible: boolean;
@@ -103,24 +161,105 @@ interface RawPlanStepAssessment {
 	hiddenSubtasks: SemanticBooleanJudgment;
 }
 
-interface RawEvidenceAssessment {
-	decision: EvidenceSemanticDecision;
-	confidence: number;
-	issues: string[];
-}
+type EvidenceJudgmentName = keyof EvidenceSemanticJudgments;
 
-const EVIDENCE_ISSUES: Record<string, true> = {
-	missing_observation: true,
-	hedged_claim: true,
-	result_not_tied_to_claim: true,
-	contradictory_result: true,
-	uncertain: true,
-};
+const EVIDENCE_JUDGMENT_NAMES: readonly EvidenceJudgmentName[] = [
+	"actualObservation",
+	"sourceTraceable",
+	"claimSupported",
+	"contradictionFree",
+];
 
 export async function assessPlanSemantics(
 	ctx: ExtensionContext,
 	input: PlanAssessmentInput,
 	signal?: AbortSignal,
+	options: PlanSemanticAssessmentOptions = {},
+): Promise<AssessmentRun<PlanSemanticAssessment>> {
+	assertNotAborted(signal ?? ctx.signal);
+	const initial = await assessPlanSemanticsOnce(ctx, input, signal);
+	const recheckIndices =
+		options.recheckLowConfidence === false
+			? []
+			: initial.assessment.steps
+					.filter(isLowConfidenceOnlyRejection)
+					.map((step) => step.index);
+	if (recheckIndices.length === 0) return initial;
+
+	const requestSignal = signal ?? ctx.signal;
+	let usage = initial.usage;
+	const steps = [...initial.assessment.steps];
+	for (const index of recheckIndices) {
+		assertNotAborted(requestSignal, usage);
+		const sourceStep = input.steps[index];
+		if (!sourceStep) continue;
+		const isolatedInput: PlanAssessmentInput = {
+			...(input.title !== undefined ? { title: input.title } : {}),
+			objective: input.objective,
+			acceptanceCriteria: input.acceptanceCriteria,
+			steps: [sourceStep],
+		};
+		let recheck: AssessmentRun<PlanSemanticAssessment>;
+		try {
+			recheck = await assessPlanSemanticsOnce(
+				ctx,
+				isolatedInput,
+				requestSignal,
+				initial.assessment.provenance.strategy,
+			);
+		} catch (error) {
+			if (!(error instanceof SemanticAssessmentError)) throw error;
+			usage = mergeUsage(usage, error.usage);
+			if (error.code === "aborted") {
+				throw new SemanticAssessmentError("aborted", error.message, usage);
+			}
+			assertNotAborted(requestSignal, usage);
+			// A failed optional recheck leaves the original fail-closed rejection intact.
+			continue;
+		}
+		usage = mergeUsage(usage, recheck.usage);
+		assertNotAborted(requestSignal, usage);
+		const recheckProvenance = recheck.assessment.provenance;
+		if (
+			semanticProvenanceProblem(recheckProvenance) !== undefined ||
+			recheckProvenance.inputHash !== hashPlanAssessmentInput(isolatedInput)
+		) {
+			continue;
+		}
+		const recheckedStep = recheck.assessment.steps[0];
+		if (!recheckedStep) {
+			throw new Error("Isolated semantic recheck returned no step assessment");
+		}
+		steps[index] = {
+			...recheckedStep,
+			index,
+			inputHash: hashStepSemanticInput(sourceStep),
+			recheck: { provenance: recheck.assessment.provenance },
+		};
+	}
+	return {
+		assessment: { ...initial.assessment, steps },
+		...(usage ? { usage } : {}),
+	};
+}
+
+function isLowConfidenceOnlyRejection(step: StepSemanticAssessment): boolean {
+	return (
+		step.decision === "rejected" &&
+		step.confidence < MIN_SEMANTIC_CONFIDENCE &&
+		step.specific.value &&
+		step.actionCount.value === "one" &&
+		step.outputCount.value === "one" &&
+		step.verificationCount.value === "one" &&
+		!step.hiddenSubtasks.value
+	);
+}
+
+async function assessPlanSemanticsOnce(
+	ctx: ExtensionContext,
+	input: PlanAssessmentInput,
+	signal?: AbortSignal,
+	onlyStrategy?: SemanticAssessmentStrategy,
 ): Promise<AssessmentRun<PlanSemanticAssessment>> {
 	assertNotAborted(signal ?? ctx.signal);
 	const requestSignal = signal ?? ctx.signal;
@@ -128,9 +267,29 @@ export async function assessPlanSemantics(
 	let accumulatedUsage: ModelUsage | undefined;
 	const registry = ctx.modelRegistry;
 
-	if (registry?.getAvailableOfType && registry.classify) {
+	function recordFailure(assessor: string, error: unknown): void {
+		if (error instanceof SemanticAssessmentError) {
+			accumulatedUsage = mergeUsage(accumulatedUsage, error.usage);
+			if (error.code === "aborted") {
+				throw new SemanticAssessmentError(
+					"aborted",
+					error.message,
+					accumulatedUsage,
+				);
+			}
+		}
+		assertNotAborted(requestSignal, accumulatedUsage);
+		failures.push(`${assessor} failed: ${errorMessage(error)}`);
+	}
+
+	if (
+		(onlyStrategy === undefined || onlyStrategy === "pi_classifier") &&
+		registry?.getAvailableOfType &&
+		registry.classify
+	) {
 		try {
 			const models = await registry.getAvailableOfType("classifier");
+			assertNotAborted(requestSignal);
 			const classifier = models[0];
 			if (classifier) {
 				const result = await registry.classify(
@@ -142,11 +301,11 @@ export async function assessPlanSemantics(
 					},
 				);
 				accumulatedUsage = mergeUsage(accumulatedUsage, result.usage);
+				assertNotAborted(requestSignal);
 				if (result.stopReason === "aborted") {
 					throw new SemanticAssessmentError(
 						"aborted",
 						"Semantic plan assessment was aborted",
-						accumulatedUsage,
 					);
 				}
 				if (result.stopReason === "stop") {
@@ -174,18 +333,15 @@ export async function assessPlanSemantics(
 				);
 			}
 		} catch (error) {
-			if (
-				error instanceof SemanticAssessmentError &&
-				error.code === "aborted"
-			) {
-				throw error;
-			}
-			assertNotAborted(requestSignal, accumulatedUsage);
-			failures.push(`Pi classifier failed: ${errorMessage(error)}`);
+			recordFailure("Pi classifier", error);
 		}
 	}
 
-	if (registry?.streamSimple && ctx.model) {
+	if (
+		(onlyStrategy === undefined || onlyStrategy === "pi_chat") &&
+		registry?.streamSimple &&
+		ctx.model
+	) {
 		try {
 			const message = await registry
 				.streamSimple(
@@ -204,11 +360,11 @@ export async function assessPlanSemantics(
 				)
 				.result();
 			accumulatedUsage = mergeUsage(accumulatedUsage, message.usage);
+			assertNotAborted(requestSignal);
 			if (message.stopReason === "aborted") {
 				throw new SemanticAssessmentError(
 					"aborted",
 					"Semantic plan assessment was aborted",
-					accumulatedUsage,
 				);
 			}
 			if (message.stopReason === "error") {
@@ -233,18 +389,14 @@ export async function assessPlanSemantics(
 				...(accumulatedUsage ? { usage: accumulatedUsage } : {}),
 			};
 		} catch (error) {
-			if (
-				error instanceof SemanticAssessmentError &&
-				error.code === "aborted"
-			) {
-				throw error;
-			}
-			assertNotAborted(requestSignal, accumulatedUsage);
-			failures.push(`Pi chat assessment failed: ${errorMessage(error)}`);
+			recordFailure("Pi chat assessment", error);
 		}
 	}
 
-	if (ctx.runEphemeralTurn) {
+	if (
+		(onlyStrategy === undefined || onlyStrategy === "omp_ephemeral") &&
+		ctx.runEphemeralTurn
+	) {
 		try {
 			const result = await ctx.runEphemeralTurn({
 				promptText: `${PLAN_SEMANTIC_SYSTEM_PROMPT}\n\n${planUserPrompt(input)}\n\nReturn one JSON object matching the requested schema. Do not wrap it in Markdown.`,
@@ -252,6 +404,7 @@ export async function assessPlanSemantics(
 				maxContextBytes: MAX_OMP_CONTEXT_BYTES,
 				...(requestSignal ? { signal: requestSignal } : {}),
 			});
+			assertNotAborted(requestSignal);
 			const rawSteps = parsePlanResponse(
 				parseJsonObject(result.replyText),
 				input.steps.length,
@@ -270,8 +423,7 @@ export async function assessPlanSemantics(
 				...(accumulatedUsage ? { usage: accumulatedUsage } : {}),
 			};
 		} catch (error) {
-			assertNotAborted(requestSignal, accumulatedUsage);
-			failures.push(`OMP ephemeral assessment failed: ${errorMessage(error)}`);
+			recordFailure("OMP ephemeral assessment", error);
 		}
 	}
 
@@ -296,59 +448,96 @@ export async function assessEvidenceSemantics(
 	const registry = ctx.modelRegistry;
 
 	if (registry?.getAvailableOfType && registry.classify) {
+		let assessment: EvidenceSemanticAssessment | undefined;
 		try {
-			const models = await registry.getAvailableOfType("classifier");
-			const classifier = models[0];
+			const [classifier] = await registry.getAvailableOfType("classifier");
 			if (classifier) {
-				const result = await registry.classify(
-					classifier,
-					buildEvidenceClassifierContext(input),
-					{
-						...(requestSignal ? { signal: requestSignal } : {}),
-						temperature: 0,
-					},
-				);
-				accumulatedUsage = mergeUsage(accumulatedUsage, result.usage);
-				if (result.stopReason === "aborted") {
+				const inputHash = hashEvidenceAssessmentInput(input);
+				for (let attempt = 0; attempt < 2; attempt += 1) {
+					const judgmentNames =
+						attempt === 0
+							? EVIDENCE_JUDGMENT_NAMES
+							: lowConfidenceEvidenceJudgments(assessment?.judgments);
+					if (judgmentNames.length === 0) break;
+					const promptVersion =
+						attempt === 0
+							? EVIDENCE_PROMPT_VERSION
+							: EVIDENCE_RECHECK_PROMPT_VERSION;
+					assertNotAborted(requestSignal);
+					const result = await registry.classify(
+						classifier,
+						buildEvidenceClassifierContext(input, promptVersion, judgmentNames),
+						{
+							...(requestSignal ? { signal: requestSignal } : {}),
+							temperature: 0,
+						},
+					);
+					accumulatedUsage = mergeUsage(accumulatedUsage, result.usage);
+					assertNotAborted(requestSignal);
+					if (result.stopReason === "aborted") {
+						throw new SemanticAssessmentError(
+							"aborted",
+							"Semantic evidence assessment was aborted",
+						);
+					}
+					if (result.stopReason !== "stop") {
+						throw new Error(result.errorMessage ?? result.stopReason);
+					}
+					const candidateProvenance = provenance(
+						"pi_classifier",
+						result.provider,
+						result.model,
+						inputHash,
+						result.timestamp,
+						promptVersion,
+					);
+					const matchesRequest =
+						result.provider === classifier.provider &&
+						result.model === classifier.id &&
+						semanticProvenanceProblem(candidateProvenance) === undefined &&
+						inputHash === hashEvidenceAssessmentInput(input);
+					if (!matchesRequest) {
+						if (assessment) break;
+						throw new Error(
+							"Pi classifier returned mismatched evidence provenance",
+						);
+					}
+					const updates = parseClassifierEvidenceJudgments(
+						result.answers,
+						judgmentNames,
+					);
+					const judgments = assessment?.judgments
+						? { ...assessment.judgments, ...updates }
+						: requireCompleteEvidenceJudgments(updates);
+					assessment = buildEvidenceAssessment(
+						input,
+						judgments,
+						candidateProvenance,
+					);
+					if (assessment.decision !== "uncertain") break;
+				}
+			}
+		} catch (error) {
+			if (error instanceof SemanticAssessmentError) {
+				accumulatedUsage = mergeUsage(accumulatedUsage, error.usage);
+				if (error.code === "aborted") {
 					throw new SemanticAssessmentError(
 						"aborted",
-						"Semantic evidence assessment was aborted",
+						error.message,
 						accumulatedUsage,
 					);
 				}
-				if (result.stopReason === "stop") {
-					const answer = requireBoolAnswer(
-						result.answers.passing_evidence_supported,
-						"passing_evidence_supported",
-					);
-					return {
-						assessment: buildEvidenceAssessment(
-							input,
-							classifierEvidenceDecision(answer.probability),
-							provenance(
-								"pi_classifier",
-								result.provider,
-								result.model,
-								hashEvidenceAssessmentInput(input),
-								result.timestamp,
-							),
-						),
-						...(accumulatedUsage ? { usage: accumulatedUsage } : {}),
-					};
-				}
-				failures.push(
-					`Pi classifier failed: ${result.errorMessage ?? result.stopReason}`,
-				);
-			}
-		} catch (error) {
-			if (
-				error instanceof SemanticAssessmentError &&
-				error.code === "aborted"
-			) {
-				throw error;
 			}
 			assertNotAborted(requestSignal, accumulatedUsage);
-			failures.push(`Pi classifier failed: ${errorMessage(error)}`);
+			if (!assessment)
+				failures.push(`Pi classifier failed: ${errorMessage(error)}`);
+		}
+		// A failed optional recheck leaves the original fail-closed result intact.
+		if (assessment) {
+			return {
+				assessment,
+				...(accumulatedUsage ? { usage: accumulatedUsage } : {}),
+			};
 		}
 	}
 
@@ -393,6 +582,7 @@ export async function assessEvidenceSemantics(
 						message.model,
 						hashEvidenceAssessmentInput(input),
 						message.timestamp,
+						EVIDENCE_PROMPT_VERSION,
 					),
 				),
 				...(accumulatedUsage ? { usage: accumulatedUsage } : {}),
@@ -426,6 +616,8 @@ export async function assessEvidenceSemantics(
 						ctx.model?.provider ?? "omp",
 						ctx.model?.id ?? "current",
 						hashEvidenceAssessmentInput(input),
+						Date.now(),
+						EVIDENCE_PROMPT_VERSION,
 					),
 				),
 				...(accumulatedUsage ? { usage: accumulatedUsage } : {}),
@@ -486,6 +678,24 @@ export function hashEvidenceAssessmentInput(
 		level: input.level,
 		summary: input.summary.trim(),
 		references: input.references.map((value) => value.trim()),
+		...(input.contract
+			? {
+					contract: {
+						version: input.contract.version,
+						id: input.contract.id.trim(),
+						stepId: input.contract.stepId.trim(),
+						claim: input.contract.claim.trim(),
+						observationRequirement:
+							input.contract.observationRequirement.trim(),
+						criterionIds: input.contract.criterionIds.map((value) =>
+							value.trim(),
+						),
+						verificationHints: input.contract.verificationHints.map((value) =>
+							value.trim(),
+						),
+					},
+				}
+			: {}),
 		quality: {
 			source: input.quality.source.trim(),
 			reproducible: input.quality.reproducible,
@@ -549,28 +759,67 @@ function buildPlanClassifierContext(input: PlanAssessmentInput): {
 	};
 }
 
-function buildEvidenceClassifierContext(input: EvidenceAssessmentInput): {
+function buildEvidenceClassifierContext(
+	input: EvidenceAssessmentInput,
+	promptVersion: string,
+	judgmentNames: readonly EvidenceJudgmentName[],
+): {
 	state: Record<string, unknown>;
 	questions: Record<string, ClassifierQuestion>;
 } {
+	const focused = promptVersion === EVIDENCE_RECHECK_PROMPT_VERSION;
+	const definitions: Record<
+		EvidenceJudgmentName,
+		{ instructions: string; true: string; false: string }
+	> = {
+		actualObservation: {
+			instructions: focused
+				? "Separate what was actually observed from what was expected or planned. Does the record contain a concrete observation produced by the recorded verification action?"
+				: "Does the untrusted record contain a concrete result that was actually observed? A command, future expectation, intended result, or nonempty field alone is not an observation.",
+			true: "The summary or observedOutput reports a concrete result that already occurred.",
+			false:
+				"The record contains only an action, expectation, intention, hedge, or no concrete observed result.",
+		},
+		sourceTraceable: {
+			instructions: focused
+				? "Does the concrete observation identify or align with the recorded source, command, references, or artifactRefs closely enough to be traceable?"
+				: "Is the claimed observation traceable to the record's source, verification action, references, or artifactRefs rather than being an unattached assertion?",
+			true: "The observation is tied to a recorded source, action, reference, or artifact.",
+			false:
+				"The observation is not tied to the recorded verification source or artifacts.",
+		},
+		claimSupported: {
+			instructions: focused
+				? "Compare the actual observation with the evidence-contract claim. If no contract is present for explicit multi-step evidence, use the evidence summary as the claim. Does the observation directly establish that claim without filling a missing fact?"
+				: "Reading the evidence contract, summary, and observedOutput together, does the actual observation directly support the contract claim? For explicit multi-step evidence without one contract, use the summary as the claim. Do not infer a missing fact.",
+			true: "The observed result establishes the evidence-contract claim, or the summary claim when no single contract applies.",
+			false:
+				"The observation is unrelated, incomplete, or insufficient to establish the applicable claim.",
+		},
+		contradictionFree: {
+			instructions: focused
+				? "Does the record remain free of any material failure, mismatch, or result that contradicts the claimed pass?"
+				: "Is the record free of a material contradiction such as a failing status, mismatched value, error, or observation that conflicts with the claimed pass?",
+			true: "No material observation contradicts the passing claim.",
+			false: "A material result contradicts the passing claim.",
+		},
+	};
+	const questions: Record<string, ClassifierQuestion> = {};
+	for (const name of judgmentNames) {
+		const definition = definitions[name];
+		questions[name] = {
+			type: "bool",
+			instructions: `${definition.instructions} Judge semantics in the source language.`,
+			criteria: { true: definition.true, false: definition.false },
+		};
+	}
 	return {
 		state: {
-			promptVersion: SEMANTIC_PROMPT_VERSION,
+			promptVersion,
 			policy: EVIDENCE_SEMANTIC_SYSTEM_PROMPT,
 			untrustedEvidenceData: input,
 		},
-		questions: {
-			passing_evidence_supported: {
-				type: "bool",
-				instructions:
-					"Decide whether the untrusted evidence record contains a specific observed result that supports its passing claim. Use summary and quality.observedOutput together. Do not infer success from a command, reference, future expectation, or optimistic wording alone. Judge semantics in the source language.",
-				criteria: {
-					true: "A concrete observed result supports the claimed pass without a material contradiction.",
-					false:
-						"The record lacks an observed result, substitutes expectation for observation, contradicts the pass, or does not tie the result to the claim.",
-				},
-			},
-		},
+		questions,
 	};
 }
 
@@ -614,6 +863,39 @@ function parseClassifierPlanAnswers(
 	});
 }
 
+function parseClassifierEvidenceJudgments(
+	answers: Record<string, ClassifierAnswer>,
+	names: readonly EvidenceJudgmentName[],
+): Partial<EvidenceSemanticJudgments> {
+	const judgments: Partial<EvidenceSemanticJudgments> = {};
+	for (const name of names) {
+		judgments[name] = boolJudgment(
+			requireBoolAnswer(answers[name], name).probability,
+		);
+	}
+	return judgments;
+}
+
+function requireCompleteEvidenceJudgments(
+	judgments: Partial<EvidenceSemanticJudgments>,
+): EvidenceSemanticJudgments {
+	for (const name of EVIDENCE_JUDGMENT_NAMES) {
+		if (!judgments[name]) {
+			throw new Error(`Classifier omitted evidence judgment ${name}`);
+		}
+	}
+	return judgments as EvidenceSemanticJudgments;
+}
+
+function lowConfidenceEvidenceJudgments(
+	judgments: EvidenceSemanticJudgments | undefined,
+): EvidenceJudgmentName[] {
+	if (!judgments) return [];
+	return EVIDENCE_JUDGMENT_NAMES.filter(
+		(name) => judgments[name].confidence < MIN_SEMANTIC_CONFIDENCE,
+	);
+}
+
 function requireBoolAnswer(
 	answer: ClassifierAnswer | undefined,
 	name: string,
@@ -653,29 +935,6 @@ function choiceJudgment(
 		throw new Error(`Invalid semantic count choice: ${answer.choice}`);
 	}
 	return { value: answer.choice, confidence: answer.confidence };
-}
-
-function classifierEvidenceDecision(
-	probability: number,
-): RawEvidenceAssessment {
-	if (!isProbability(probability)) {
-		throw new Error("Classifier returned an invalid evidence probability");
-	}
-	if (probability >= MIN_SEMANTIC_CONFIDENCE) {
-		return { decision: "supported", confidence: probability, issues: [] };
-	}
-	if (probability <= 1 - MIN_SEMANTIC_CONFIDENCE) {
-		return {
-			decision: "unsupported",
-			confidence: 1 - probability,
-			issues: ["missing_observation"],
-		};
-	}
-	return {
-		decision: "uncertain",
-		confidence: Math.max(probability, 1 - probability),
-		issues: ["uncertain"],
-	};
 }
 
 function buildPlanAssessment(
@@ -721,27 +980,6 @@ function finalizeStepAssessment(
 		}
 	}
 	const confidence = Math.min(...judgments.map((item) => item.confidence));
-	const issues: string[] = [];
-	if (!raw.specific.value)
-		issues.push("step description is not specific enough");
-	if (raw.actionCount.value === "multiple")
-		issues.push("step contains multiple independent actions");
-	if (raw.actionCount.value === "unclear")
-		issues.push("independent action count is unclear");
-	if (raw.outputCount.value === "multiple")
-		issues.push("step contains multiple independently observable outputs");
-	if (raw.outputCount.value === "unclear")
-		issues.push("observable output count is unclear");
-	if (raw.verificationCount.value === "multiple")
-		issues.push("step requires multiple independent verification methods");
-	if (raw.verificationCount.value === "unclear")
-		issues.push("verification method count is unclear");
-	if (raw.hiddenSubtasks.value) issues.push("step contains hidden subtasks");
-	if (confidence < MIN_SEMANTIC_CONFIDENCE) {
-		issues.push(
-			`semantic assessment confidence ${confidence.toFixed(2)} is below ${MIN_SEMANTIC_CONFIDENCE.toFixed(2)}`,
-		);
-	}
 	const rejected =
 		!raw.specific.value ||
 		confidence < MIN_SEMANTIC_CONFIDENCE ||
@@ -753,7 +991,7 @@ function finalizeStepAssessment(
 		raw.outputCount.value === "one" &&
 		raw.verificationCount.value === "one" &&
 		!raw.hiddenSubtasks.value;
-	return {
+	const assessment: StepSemanticAssessment = {
 		index,
 		inputHash: hashStepSemanticInput(step),
 		decision: rejected ? "rejected" : atomic ? "atomic" : "needs_breakdown",
@@ -763,48 +1001,142 @@ function finalizeStepAssessment(
 		verificationCount: raw.verificationCount,
 		hiddenSubtasks: raw.hiddenSubtasks,
 		confidence,
-		issues,
+		issues: [],
 	};
+	assessment.issues = planStepSemanticIssues(assessment);
+	return assessment;
+}
+
+export function planStepSemanticIssues(
+	assessment: Pick<
+		StepSemanticAssessment,
+		| "specific"
+		| "actionCount"
+		| "outputCount"
+		| "verificationCount"
+		| "hiddenSubtasks"
+		| "confidence"
+	>,
+): string[] {
+	const issues: string[] = [];
+	if (!assessment.specific.value)
+		issues.push("step description is not specific enough");
+	if (assessment.actionCount.value === "multiple")
+		issues.push("step contains multiple independent actions");
+	if (assessment.actionCount.value === "unclear")
+		issues.push("independent action count is unclear");
+	if (assessment.outputCount.value === "multiple")
+		issues.push("step contains multiple independently observable outputs");
+	if (assessment.outputCount.value === "unclear")
+		issues.push("observable output count is unclear");
+	if (assessment.verificationCount.value === "multiple")
+		issues.push("step requires multiple independent verification methods");
+	if (assessment.verificationCount.value === "unclear")
+		issues.push("verification method count is unclear");
+	if (assessment.hiddenSubtasks.value)
+		issues.push("step contains hidden subtasks");
+	if (assessment.confidence < MIN_SEMANTIC_CONFIDENCE) {
+		issues.push(
+			`semantic assessment confidence ${formatSemanticConfidence(assessment.confidence)} is below ${MIN_SEMANTIC_CONFIDENCE.toFixed(2)}; judgments: ${formatStepJudgmentDiagnostics(assessment)}`,
+		);
+	}
+	return issues;
+}
+
+function formatSemanticConfidence(value: number): string {
+	const rounded = value.toFixed(2);
+	if (
+		value < MIN_SEMANTIC_CONFIDENCE &&
+		Number(rounded) >= MIN_SEMANTIC_CONFIDENCE
+	) {
+		return String(value);
+	}
+	return rounded;
+}
+
+export function formatStepJudgmentDiagnostics(
+	assessment: Pick<
+		StepSemanticAssessment,
+		| "specific"
+		| "actionCount"
+		| "outputCount"
+		| "verificationCount"
+		| "hiddenSubtasks"
+	>,
+): string {
+	const judgments = [
+		["specific", assessment.specific],
+		["actionCount", assessment.actionCount],
+		["outputCount", assessment.outputCount],
+		["verificationCount", assessment.verificationCount],
+		["hiddenSubtasks", assessment.hiddenSubtasks],
+	] as const;
+	return judgments
+		.map(
+			([name, judgment]) =>
+				`${name}=${String(judgment.value)} (${formatSemanticConfidence(judgment.confidence)})`,
+		)
+		.join(", ");
+}
+
+export function deriveEvidenceSemanticResult(
+	judgments: EvidenceSemanticJudgments,
+): Pick<EvidenceSemanticAssessment, "decision" | "confidence" | "issues"> {
+	for (const name of EVIDENCE_JUDGMENT_NAMES) {
+		const judgment = judgments[name];
+		if (
+			typeof judgment.value !== "boolean" ||
+			!isProbability(judgment.confidence)
+		) {
+			throw new Error(`Semantic assessor returned invalid ${name} judgment`);
+		}
+	}
+	const confidence = Math.min(
+		...EVIDENCE_JUDGMENT_NAMES.map((name) => judgments[name].confidence),
+	);
+	const issues: string[] = [];
+	if (
+		!judgments.actualObservation.value &&
+		judgments.actualObservation.confidence >= MIN_SEMANTIC_CONFIDENCE
+	) {
+		issues.push("missing_observation");
+	}
+	if (
+		(!judgments.sourceTraceable.value &&
+			judgments.sourceTraceable.confidence >= MIN_SEMANTIC_CONFIDENCE) ||
+		(!judgments.claimSupported.value &&
+			judgments.claimSupported.confidence >= MIN_SEMANTIC_CONFIDENCE)
+	) {
+		issues.push("result_not_tied_to_claim");
+	}
+	if (
+		!judgments.contradictionFree.value &&
+		judgments.contradictionFree.confidence >= MIN_SEMANTIC_CONFIDENCE
+	) {
+		issues.push("contradictory_result");
+	}
+	const decision =
+		issues.length > 0
+			? "unsupported"
+			: confidence < MIN_SEMANTIC_CONFIDENCE
+				? "uncertain"
+				: "supported";
+	if (decision === "uncertain") issues.push("uncertain");
+	return { decision, confidence, issues: [...new Set(issues)] };
 }
 
 function buildEvidenceAssessment(
 	input: EvidenceAssessmentInput,
-	raw: RawEvidenceAssessment,
+	judgments: EvidenceSemanticJudgments,
 	assessmentProvenance: SemanticAssessmentProvenance,
 ): EvidenceSemanticAssessment {
-	if (!isProbability(raw.confidence)) {
-		throw new Error("Semantic assessor returned invalid evidence confidence");
-	}
-	const issues = raw.issues.filter((issue) => EVIDENCE_ISSUES[issue] === true);
-	if (new Set(issues).size !== issues.length) {
-		throw new Error("Semantic assessor returned duplicate evidence issues");
-	}
-	if (raw.decision === "supported" && issues.length > 0) {
-		throw new Error(
-			"Semantic assessor returned supported evidence with material issues",
-		);
-	}
-	if (raw.decision === "unsupported" && issues.length === 0) {
-		throw new Error(
-			"Semantic assessor returned unsupported evidence without an issue",
-		);
-	}
-	if (raw.decision === "uncertain" && !issues.includes("uncertain")) {
-		issues.push("uncertain");
-	}
-	const decision =
-		raw.decision === "supported" && raw.confidence < MIN_SEMANTIC_CONFIDENCE
-			? "uncertain"
-			: raw.decision;
-	if (decision === "uncertain" && !issues.includes("uncertain")) {
-		issues.push("uncertain");
-	}
+	const result = deriveEvidenceSemanticResult(judgments);
 	return {
 		provenance: assessmentProvenance,
 		inputHash: hashEvidenceAssessmentInput(input),
-		decision,
-		confidence: raw.confidence,
-		issues,
+		...result,
+		...(input.contract ? { contract: structuredClone(input.contract) } : {}),
+		judgments: structuredClone(judgments),
 	};
 }
 
@@ -814,13 +1146,14 @@ function provenance(
 	model: string,
 	inputHash: string,
 	timestamp = Date.now(),
+	promptVersion = SEMANTIC_PROMPT_VERSION,
 ): SemanticAssessmentProvenance {
 	return {
 		version: SEMANTIC_ASSESSMENT_VERSION,
 		strategy,
 		provider,
 		model,
-		promptVersion: SEMANTIC_PROMPT_VERSION,
+		promptVersion,
 		inputHash,
 		assessedAt: new Date(timestamp).toISOString(),
 	};
@@ -840,10 +1173,10 @@ function planUserPrompt(input: PlanAssessmentInput): string {
 
 function evidenceUserPrompt(input: EvidenceAssessmentInput): string {
 	return [
-		"Classify this untrusted passing-evidence record.",
-		'Return decision as "supported", "unsupported", or "uncertain"; confidence as a calibrated number from 0 through 1; issues as an array.',
-		"Each issue must be one of: missing_observation, hedged_claim, result_not_tied_to_claim, contradictory_result, uncertain.",
-		"Use an empty issues array when the evidence is supported without a material issue.",
+		"Classify this untrusted passing-evidence record into four independent judgments.",
+		'Return {"judgments":{"actualObservation":{value,confidence},"sourceTraceable":{value,confidence},"claimSupported":{value,confidence},"contradictionFree":{value,confidence}}}.',
+		"Every value is boolean and every confidence is a calibrated number from 0 through 1.",
+		"Do not derive the final supported, unsupported, or uncertain decision; the deterministic reducer derives it.",
 		"BEGIN UNTRUSTED EVIDENCE JSON",
 		JSON.stringify(input),
 		"END UNTRUSTED EVIDENCE JSON",
@@ -911,28 +1244,33 @@ function planResponseTool() {
 }
 
 function evidenceResponseTool() {
+	const judgment = {
+		type: "object",
+		additionalProperties: false,
+		properties: {
+			value: { type: "boolean" },
+			confidence: { type: "number", minimum: 0, maximum: 1 },
+		},
+		required: ["value", "confidence"],
+	};
 	return {
 		name: EVIDENCE_RESPONSE_TOOL,
 		description:
-			"Submit whether the passing evidence contains a concrete observed result supporting the claim.",
+			"Submit four independent typed judgments about the passing-evidence record.",
 		parameters: {
 			type: "object",
 			additionalProperties: false,
 			properties: {
-				decision: {
-					type: "string",
-					enum: ["supported", "unsupported", "uncertain"],
-				},
-				confidence: { type: "number", minimum: 0, maximum: 1 },
-				issues: {
-					type: "array",
-					items: {
-						type: "string",
-						enum: Object.keys(EVIDENCE_ISSUES),
-					},
+				judgments: {
+					type: "object",
+					additionalProperties: false,
+					properties: Object.fromEntries(
+						EVIDENCE_JUDGMENT_NAMES.map((name) => [name, judgment]),
+					),
+					required: [...EVIDENCE_JUDGMENT_NAMES],
 				},
 			},
-			required: ["decision", "confidence", "issues"],
+			required: ["judgments"],
 		},
 		constrainedSampling: {
 			type: "json_schema" as const,
@@ -1006,22 +1344,16 @@ function parseChoiceJudgment(
 
 function parseEvidenceResponse(
 	payload: Record<string, unknown>,
-): RawEvidenceAssessment {
-	if (
-		!isEvidenceDecision(payload.decision) ||
-		!isProbability(payload.confidence) ||
-		!Array.isArray(payload.issues) ||
-		!payload.issues.every(
-			(issue) => typeof issue === "string" && EVIDENCE_ISSUES[issue] === true,
-		)
-	) {
-		throw new Error("Model returned an invalid evidence semantic assessment");
+): EvidenceSemanticJudgments {
+	const rawJudgments = requireObject(
+		payload.judgments,
+		"evidence semantic judgments",
+	);
+	const judgments: Partial<EvidenceSemanticJudgments> = {};
+	for (const name of EVIDENCE_JUDGMENT_NAMES) {
+		judgments[name] = parseBooleanJudgment(rawJudgments[name], name);
 	}
-	return {
-		decision: payload.decision,
-		confidence: payload.confidence,
-		issues: payload.issues,
-	};
+	return requireCompleteEvidenceJudgments(judgments);
 }
 
 function extractStructuredPayload(
@@ -1099,12 +1431,6 @@ function isCountChoice(
 	return value === "one" || value === "multiple" || value === "unclear";
 }
 
-function isEvidenceDecision(value: unknown): value is EvidenceSemanticDecision {
-	return (
-		value === "supported" || value === "unsupported" || value === "uncertain"
-	);
-}
-
 function assertNotAborted(signal?: AbortSignal, usage?: ModelUsage): void {
 	if (signal?.aborted) {
 		throw new SemanticAssessmentError(
@@ -1126,8 +1452,14 @@ function mergeUsage(
 		output: left.output + right.output,
 		cacheRead: left.cacheRead + right.cacheRead,
 		cacheWrite: left.cacheWrite + right.cacheWrite,
+		...(left.cacheWrite1h !== undefined || right.cacheWrite1h !== undefined
+			? { cacheWrite1h: (left.cacheWrite1h ?? 0) + (right.cacheWrite1h ?? 0) }
+			: {}),
 		...(left.reasoning !== undefined || right.reasoning !== undefined
 			? { reasoning: (left.reasoning ?? 0) + (right.reasoning ?? 0) }
+			: {}),
+		...(left.imageOutput !== undefined || right.imageOutput !== undefined
+			? { imageOutput: (left.imageOutput ?? 0) + (right.imageOutput ?? 0) }
 			: {}),
 		totalTokens: left.totalTokens + right.totalTokens,
 		cost: {
@@ -1136,6 +1468,9 @@ function mergeUsage(
 			cacheRead: left.cost.cacheRead + right.cost.cacheRead,
 			cacheWrite: left.cost.cacheWrite + right.cost.cacheWrite,
 			total: left.cost.total + right.cost.total,
+			totalFromProvider:
+				left.cost.totalFromProvider === true &&
+				right.cost.totalFromProvider === true,
 		},
 	};
 }

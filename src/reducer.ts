@@ -1,6 +1,7 @@
 import {
 	type AcceptanceCriterion,
 	createEmptyState,
+	EVIDENCE_CONTRACT_VERSION,
 	type EvidenceQuality,
 	type EvidenceSemanticAssessment,
 	isAtMaximumDecompositionDepth,
@@ -10,7 +11,7 @@ import {
 	MAX_EVIDENCE_SUMMARY_LENGTH,
 	type PlanQuality,
 	type PlanSemanticAssessment,
-	SEMANTIC_ASSESSMENT_VERSION,
+	type StepEvidenceContract,
 	type StepSemanticAssessment,
 	type Task,
 	type TaskEvent,
@@ -22,20 +23,21 @@ import {
 	type TaskStepInput,
 } from "./model.ts";
 import {
+	deriveEvidenceSemanticResult,
+	EVIDENCE_PROMPT_VERSION,
+	EVIDENCE_RECHECK_PROMPT_VERSION,
+	formatStepJudgmentDiagnostics,
 	hashEvidenceAssessmentInput,
 	hashPlanAssessmentInput,
 	hashStepSemanticInput,
 	MIN_SEMANTIC_CONFIDENCE,
 	type PlanAssessmentInput,
+	planStepSemanticIssues,
+	semanticProvenanceProblem,
 } from "./semantic-assessment.ts";
 import { snapshotStateIssue } from "./snapshot-validation.ts";
 
 const TERMINAL_STATUSES: TaskStatus[] = ["done", "cancelled"];
-const SEMANTIC_ASSESSMENT_STRATEGIES = new Set([
-	"pi_classifier",
-	"pi_chat",
-	"omp_ephemeral",
-]);
 const EVIDENCE_SEMANTIC_ISSUES = new Set([
 	"missing_observation",
 	"hedged_claim",
@@ -43,7 +45,6 @@ const EVIDENCE_SEMANTIC_ISSUES = new Set([
 	"contradictory_result",
 	"uncertain",
 ]);
-const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/;
 
 export type TaskTransitionErrorCode =
 	| "scope_activity_required"
@@ -339,7 +340,13 @@ function addEvidence(
 			: {}),
 		createdAt: event.createdAt,
 	};
-	validateEvidence(evidence, event.version === 2);
+	validateEvidence(
+		evidence,
+		event.version === 2,
+		task,
+		event.stepIds ?? [],
+		event.criterionIds ?? [],
+	);
 	const duplicate = findDuplicateEvidence(task, evidence);
 	if (duplicate) {
 		linkEvidenceToCriteria(task, duplicate, event.criterionIds ?? []);
@@ -659,13 +666,14 @@ function validatePlanSemanticAssessment(
 				`Semantic assessment result ${index + 1} does not match its plan step`,
 			);
 		}
-		validateStepSemanticAssessment(result, index);
+		validateStepSemanticAssessment(result, index, input);
 	}
 }
 
 function validateStepSemanticAssessment(
 	assessment: StepSemanticAssessment,
 	index: number,
+	input: PlanAssessmentInput,
 ): void {
 	if (
 		typeof assessment.specific?.value !== "boolean" ||
@@ -693,17 +701,12 @@ function validateStepSemanticAssessment(
 			`Semantic assessment result ${index + 1} has invalid confidence`,
 		);
 	}
-	const expectedIssues = expectedPlanSemanticIssues(assessment);
-	if (
-		assessment.issues.length !== expectedIssues.length ||
-		assessment.issues.some(
-			(issue, issueIndex) => issue !== expectedIssues[issueIndex],
-		)
-	) {
+	if (!hasExpectedPlanSemanticIssues(assessment)) {
 		throw new TaskTransitionError(
 			`Semantic assessment result ${index + 1} has inconsistent issues`,
 		);
 	}
+	validateStepSemanticRecheck(assessment, index, input);
 	const minimumConfidence = Math.min(...confidences.slice(0, 5));
 	if (assessment.confidence !== minimumConfidence) {
 		throw new TaskTransitionError(
@@ -735,32 +738,61 @@ function validateStepSemanticAssessment(
 	}
 }
 
-function expectedPlanSemanticIssues(
+function hasExpectedPlanSemanticIssues(
 	assessment: StepSemanticAssessment,
-): string[] {
-	const issues: string[] = [];
-	if (!assessment.specific.value)
-		issues.push("step description is not specific enough");
-	if (assessment.actionCount.value === "multiple")
-		issues.push("step contains multiple independent actions");
-	if (assessment.actionCount.value === "unclear")
-		issues.push("independent action count is unclear");
-	if (assessment.outputCount.value === "multiple")
-		issues.push("step contains multiple independently observable outputs");
-	if (assessment.outputCount.value === "unclear")
-		issues.push("observable output count is unclear");
-	if (assessment.verificationCount.value === "multiple")
-		issues.push("step requires multiple independent verification methods");
-	if (assessment.verificationCount.value === "unclear")
-		issues.push("verification method count is unclear");
-	if (assessment.hiddenSubtasks.value)
-		issues.push("step contains hidden subtasks");
-	if (assessment.confidence < MIN_SEMANTIC_CONFIDENCE) {
-		issues.push(
-			`semantic assessment confidence ${assessment.confidence.toFixed(2)} is below ${MIN_SEMANTIC_CONFIDENCE.toFixed(2)}`,
+): boolean {
+	const expectedIssues = planStepSemanticIssues(assessment);
+	if (sameStrings(assessment.issues, expectedIssues)) return true;
+	if (assessment.confidence >= MIN_SEMANTIC_CONFIDENCE) return false;
+	const legacyIssues = [
+		...expectedIssues.slice(0, -1),
+		`semantic assessment confidence ${assessment.confidence.toFixed(2)} is below ${MIN_SEMANTIC_CONFIDENCE.toFixed(2)}`,
+	];
+	return sameStrings(assessment.issues, legacyIssues);
+}
+
+function sameStrings(left: string[], right: string[]): boolean {
+	return (
+		left.length === right.length &&
+		left.every((value, index) => value === right[index])
+	);
+}
+
+function validateStepSemanticRecheck(
+	assessment: StepSemanticAssessment,
+	index: number,
+	input: PlanAssessmentInput,
+): void {
+	if (assessment.recheck === undefined) return;
+	if (
+		!assessment.recheck ||
+		typeof assessment.recheck !== "object" ||
+		Array.isArray(assessment.recheck)
+	) {
+		throw new TaskTransitionError(
+			`Semantic assessment result ${index + 1} has invalid recheck metadata`,
 		);
 	}
-	return issues;
+	validateSemanticProvenance(
+		assessment.recheck.provenance,
+		"Semantic step recheck",
+	);
+	const step = input.steps[index];
+	if (!step) return;
+	const isolatedInput: PlanAssessmentInput = {
+		...(input.title !== undefined ? { title: input.title } : {}),
+		objective: input.objective,
+		acceptanceCriteria: input.acceptanceCriteria,
+		steps: [step],
+	};
+	if (
+		assessment.recheck.provenance.inputHash !==
+		hashPlanAssessmentInput(isolatedInput)
+	) {
+		throw new TaskTransitionError(
+			`Semantic assessment result ${index + 1} recheck input hash does not match its step`,
+		);
+	}
 }
 
 function createPlanSteps(
@@ -838,8 +870,15 @@ function createPlanStep(
 		}
 	}
 	if (semanticAssessment?.decision === "rejected") {
+		const issues =
+			semanticAssessment.issues.join("; ") ||
+			"model confidence was insufficient";
+		const diagnostics =
+			semanticAssessment.confidence >= MIN_SEMANTIC_CONFIDENCE
+				? `; judgments: ${formatStepJudgmentDiagnostics(semanticAssessment)}`
+				: "";
 		throw new TaskTransitionError(
-			`Plan step ${index + 1} failed semantic assessment: ${semanticAssessment.issues.join("; ") || "model confidence was insufficient"}`,
+			`Plan step ${index + 1} failed semantic assessment: ${issues}${diagnostics}`,
 		);
 	}
 	const granularityCheck = semanticAssessment
@@ -883,10 +922,11 @@ function createPlanStep(
 			: "pending";
 	const idPrefix = options.idPrefix ?? taskId;
 	const stepNumber = (options.startIndex ?? 1) + index;
+	const id = options.idPrefix
+		? `${idPrefix}.${stepNumber}`
+		: `${taskId}-S${stepNumber}`;
 	return {
-		id: options.idPrefix
-			? `${idPrefix}.${stepNumber}`
-			: `${taskId}-S${stepNumber}`,
+		id,
 		taskId,
 		text,
 		expectedOutput,
@@ -901,9 +941,54 @@ function createPlanStep(
 		evidenceRequired: step.evidenceRequired ?? true,
 		allowedActions: step.allowedActions ?? [],
 		planQuality,
+		evidenceContract: createStepEvidenceContract(
+			id,
+			expectedOutput,
+			linkedCriteria,
+			step.allowedActions ?? [],
+		),
 		...(semanticAssessment ? { semanticAssessment } : {}),
 		...(status === "active" ? { startedAt: createdAt } : {}),
 	};
+}
+
+function createStepEvidenceContract(
+	stepId: string,
+	expectedOutput: string,
+	criterionIds: string[],
+	verificationHints: string[],
+): StepEvidenceContract {
+	return {
+		version: EVIDENCE_CONTRACT_VERSION,
+		id: `${stepId}-V1`,
+		stepId,
+		claim: expectedOutput,
+		observationRequirement:
+			"Record the actual observed result of the verification action and show how it establishes the claim.",
+		criterionIds: [...criterionIds],
+		verificationHints: [...verificationHints],
+	};
+}
+
+export function getStepEvidenceContract(
+	step: Pick<
+		TaskStep,
+		| "id"
+		| "expectedOutput"
+		| "criterionIds"
+		| "allowedActions"
+		| "evidenceContract"
+	>,
+): StepEvidenceContract {
+	return (
+		step.evidenceContract ??
+		createStepEvidenceContract(
+			step.id,
+			step.expectedOutput,
+			step.criterionIds,
+			step.allowedActions,
+		)
+	);
 }
 
 function semanticGranularityCheck(
@@ -1431,6 +1516,9 @@ function deriveProgress(task: Task): number {
 function validateEvidence(
 	evidence: TaskEvidence,
 	requireSemanticAssessment: boolean,
+	task: Task,
+	stepIds: string[],
+	criterionIds: string[],
 ): void {
 	if (!evidence.summary.trim())
 		throw new TaskTransitionError("Evidence summary is required");
@@ -1489,6 +1577,9 @@ function validateEvidence(
 			evidence.semanticAssessment,
 			evidence,
 			requireSemanticAssessment,
+			task,
+			stepIds,
+			criterionIds,
 		);
 	}
 	if (evidence.type !== "note" && evidence.references.length === 0) {
@@ -1549,6 +1640,9 @@ function validateEvidenceSemanticAssessment(
 	assessment: EvidenceSemanticAssessment | undefined,
 	evidence: TaskEvidence,
 	required: boolean,
+	task: Task,
+	stepIds: string[],
+	criterionIds: string[],
 ): void {
 	if (
 		!assessment ||
@@ -1606,11 +1700,57 @@ function validateEvidenceSemanticAssessment(
 			"Uncertain evidence semantic assessment requires the uncertain issue",
 		);
 	}
+	const structuredPrompt =
+		assessment.provenance.promptVersion === EVIDENCE_PROMPT_VERSION ||
+		assessment.provenance.promptVersion === EVIDENCE_RECHECK_PROMPT_VERSION;
+	if (assessment.judgments) {
+		let derived: Pick<
+			EvidenceSemanticAssessment,
+			"decision" | "confidence" | "issues"
+		>;
+		try {
+			derived = deriveEvidenceSemanticResult(assessment.judgments);
+		} catch {
+			throw new TaskTransitionError(
+				"Evidence semantic assessment judgments are invalid",
+			);
+		}
+		if (
+			derived.decision !== assessment.decision ||
+			derived.confidence !== assessment.confidence ||
+			!sameStrings(derived.issues, assessment.issues)
+		) {
+			throw new TaskTransitionError(
+				"Evidence semantic assessment is inconsistent with its judgments",
+			);
+		}
+	} else if (structuredPrompt) {
+		throw new TaskTransitionError(
+			"Structured evidence semantic assessment requires typed judgments",
+		);
+	}
+	const linkedStep =
+		stepIds.length === 1
+			? task.planSteps.find((step) => step.id === stepIds[0])
+			: undefined;
+	if (assessment.contract) {
+		if (stepIds.length > 0 && !stepIds.includes(assessment.contract.stepId)) {
+			throw new TaskTransitionError(
+				"Evidence contract does not target a linked plan step",
+			);
+		}
+		validateEvidenceContract(assessment.contract, linkedStep, criterionIds);
+	} else if (structuredPrompt && linkedStep) {
+		throw new TaskTransitionError(
+			"Structured evidence semantic assessment requires the linked step contract",
+		);
+	}
 	const expectedHash = hashEvidenceAssessmentInput({
 		type: evidence.type,
 		level: evidence.level,
 		summary: evidence.summary,
 		references: evidence.references,
+		...(assessment.contract ? { contract: assessment.contract } : {}),
 		quality: evidence.quality,
 	});
 	if (
@@ -1625,49 +1765,74 @@ function validateEvidenceSemanticAssessment(
 		assessment.decision !== "supported" ||
 		assessment.confidence < MIN_SEMANTIC_CONFIDENCE
 	) {
+		const reason =
+			assessment.decision === "unsupported"
+				? "unsupported: the observed result does not establish the passing claim"
+				: "uncertain: could not determine whether the observed result supports the passing claim";
+		const details = assessment.issues.filter(
+			(issue) => issue !== "missing_observation" && issue !== "uncertain",
+		);
 		throw new TaskTransitionError(
-			`Passing evidence failed semantic assessment: ${assessment.issues.join("; ") || assessment.decision}`,
+			`Passing evidence failed semantic assessment: ${[reason, ...details].join("; ")}`,
+		);
+	}
+}
+
+function validateEvidenceContract(
+	contract: StepEvidenceContract,
+	linkedStep: TaskStep | undefined,
+	criterionIds: string[],
+): void {
+	if (
+		!contract ||
+		typeof contract !== "object" ||
+		Array.isArray(contract) ||
+		contract.version !== EVIDENCE_CONTRACT_VERSION ||
+		typeof contract.id !== "string" ||
+		!contract.id.trim() ||
+		typeof contract.stepId !== "string" ||
+		!contract.stepId.trim() ||
+		typeof contract.claim !== "string" ||
+		!contract.claim.trim() ||
+		typeof contract.observationRequirement !== "string" ||
+		!contract.observationRequirement.trim() ||
+		!Array.isArray(contract.criterionIds) ||
+		!contract.criterionIds.every((value) => typeof value === "string") ||
+		!Array.isArray(contract.verificationHints) ||
+		!contract.verificationHints.every((value) => typeof value === "string")
+	) {
+		throw new TaskTransitionError("Evidence contract is invalid");
+	}
+	if (!linkedStep) return;
+	const expected = getStepEvidenceContract(linkedStep);
+	if (
+		contract.id !== expected.id ||
+		contract.stepId !== expected.stepId ||
+		contract.claim !== expected.claim ||
+		contract.observationRequirement !== expected.observationRequirement ||
+		!sameStrings(contract.criterionIds, expected.criterionIds) ||
+		!sameStrings(contract.verificationHints, expected.verificationHints) ||
+		(criterionIds.length > 0 &&
+			!criterionIds.every((criterionId) =>
+				contract.criterionIds.includes(criterionId),
+			))
+	) {
+		throw new TaskTransitionError(
+			"Evidence contract does not match the linked plan step",
 		);
 	}
 }
 
 function validateSemanticProvenance(provenance: unknown, label: string): void {
-	if (
-		!provenance ||
-		typeof provenance !== "object" ||
-		Array.isArray(provenance)
-	) {
-		throw new TaskTransitionError(`${label} provenance is invalid`);
-	}
-	const value = provenance as Record<string, unknown>;
-	if (value.version !== SEMANTIC_ASSESSMENT_VERSION) {
+	const problem = semanticProvenanceProblem(provenance);
+	if (!problem) return;
+	if (problem === "unsupported_version") {
+		const value = provenance as Record<string, unknown>;
 		throw new TaskTransitionError(
 			`Unsupported semantic assessment version: ${String(value.version)}`,
 		);
 	}
-	if (
-		typeof value.strategy !== "string" ||
-		!SEMANTIC_ASSESSMENT_STRATEGIES.has(value.strategy) ||
-		typeof value.provider !== "string" ||
-		!value.provider.trim() ||
-		typeof value.model !== "string" ||
-		!value.model.trim() ||
-		typeof value.promptVersion !== "string" ||
-		!value.promptVersion.trim() ||
-		typeof value.inputHash !== "string" ||
-		!SHA256_HEX_PATTERN.test(value.inputHash) ||
-		typeof value.assessedAt !== "string" ||
-		!isIsoTimestamp(value.assessedAt)
-	) {
-		throw new TaskTransitionError(`${label} provenance is invalid`);
-	}
-}
-
-function isIsoTimestamp(value: string): boolean {
-	const timestamp = Date.parse(value);
-	return (
-		Number.isFinite(timestamp) && new Date(timestamp).toISOString() === value
-	);
+	throw new TaskTransitionError(`${label} provenance is invalid`);
 }
 
 function isSemanticCountChoice(

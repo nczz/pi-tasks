@@ -196,6 +196,31 @@ branch navigation, rendering, and completion remain deterministic and never
 re-run inference. Existing version 1 sessions continue to replay as legacy
 history.
 
+A plan step rejected solely because the minimum of its five judgment
+confidences is below 0.70 gets one isolated re-assessment of that step alone.
+The 0.70 threshold is unchanged, substantive rejections are not retried, and a
+still-low second assessment fails closed. Plan rejection diagnostics list
+all five judgment values with confidences. Recheck provenance is optional, so
+older version 2 histories replay unchanged.
+
+Every new plan step also gets a compact evidence contract: a stable slot ID,
+the expected-output claim, linked criteria, an observation requirement, and
+verification hints. It is derived deterministically from the accepted step, so
+it adds no provider-specific generation and cannot invent scope. `task_focus`,
+`task_next`, and `task_resume` expose this contract. When `task_evidence` omits
+step and criterion IDs, pi-tasks binds the evidence to the single current step
+and its criteria; explicit links remain available for other targets.
+
+Passing evidence is classified into four independent judgments: an actual
+observation exists, its source is traceable, it supports the contract claim,
+and it contains no material contradiction. pi-tasks derives the final decision
+instead of asking the model to choose it. If a valid Pi classifier result has
+no substantive rejection but one or more judgments remain below 0.70, the same
+classifier gets one focused follow-up containing only those judgments and the
+same record. Commands and tests are never rerun. Continued uncertainty,
+insufficient support, or a failed or invalid follow-up leaves the evidence
+unrecorded. Pi chat and Oh My Pi evidence assessments remain single-call.
+
 Semantic calls consume model tokens and can add latency. Pi classifier/chat calls
 send only the assessment payload. Oh My Pi ephemeral turns may include the
 current conversation snapshot according to the host's side-turn contract; use
@@ -237,10 +262,11 @@ still include the current conversation snapshot under its side-turn contract.
 
 - Decomposition stops at depth 4. A still-non-atomic step then recommends an explicit `task_update` blocker so its remaining scope can be planned as a flat successor; pi-tasks never marks it done or creates the successor automatically.
 - Evidence fields expose the same limits enforced by the reducer: summaries 500 characters, observed output 1,000, and each reference/source/command 300. Retry templates preserve valid values and replace invalid over-limit values with explicit placeholders.
+- New steps persist compact evidence contracts. Legacy steps derive the same contract at render time, and legacy snapshots without the additive field remain readable. Omitted evidence links resolve only to the single current step; ambiguous or off-step evidence still requires explicit IDs and the existing override contract.
 - `task_update.scope` requires `activity`; `scope_change` and `off_plan` also require `scope_reason`. Missing fields return a targeted `task_update` recovery using the public snake_case parameter names.
 - Empty or omitted `criterionIds` on new and decomposed steps auto-link the available task criteria; non-empty arrays must contain known generated IDs.
 - Plan and decomposition quality is assessed from meaning in the source language through the native Pi/OMP model boundary. Caller-supplied `granularityCheck` fields are not accepted, and `allowedActions` is optional.
-- Assessment failures are fail-closed and retryable. Rejected calls persist nothing, consume no task/evidence IDs, and never fall back to keyword regexes.
+- Assessment failures are fail-closed and retryable. Rejected calls persist nothing, consume no task/evidence IDs, and never fall back to keyword regexes. Recovery text prints the rejection error once under `Error:` instead of repeating it in the recovery block.
 - Event timestamps remain ordering metadata, while collision-resistant IDs distinguish writes that occur in the same millisecond. Existing version 1/2 histories replay without deduplicating legacy IDs.
 - Malformed snapshots are rejected atomically: replay keeps the last valid state and reports the skipped entry instead of replacing state with an incomplete snapshot.
 - A failed evidence occurrence is reusable only while unresolved. After a passing rerun explicitly supersedes it, an identical later failure is recorded as a new blocker. Post-commit UI or tool-activation failures return a persisted-mutation warning rather than telling the caller to retry.

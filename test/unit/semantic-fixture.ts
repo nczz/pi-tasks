@@ -1,5 +1,6 @@
 import {
 	type EvidenceSemanticAssessment,
+	type EvidenceSemanticJudgments,
 	type PlanSemanticAssessment,
 	type PlanSemanticDecision,
 	SEMANTIC_ASSESSMENT_VERSION,
@@ -12,6 +13,8 @@ import type {
 	ModelUsage,
 } from "../../src/pi-types.ts";
 import {
+	deriveEvidenceSemanticResult,
+	EVIDENCE_PROMPT_VERSION,
 	type EvidenceAssessmentInput,
 	hashEvidenceAssessmentInput,
 	hashPlanAssessmentInput,
@@ -62,6 +65,33 @@ export function evidenceAssessment(
 	decision: "supported" | "unsupported" | "uncertain" = "supported",
 ): EvidenceSemanticAssessment {
 	const inputHash = hashEvidenceAssessmentInput(input);
+	if (input.contract) {
+		const confidence = decision === "uncertain" ? 0.55 : 0.95;
+		const judgments: EvidenceSemanticJudgments = {
+			actualObservation: {
+				value: decision !== "unsupported",
+				confidence,
+			},
+			sourceTraceable: { value: true, confidence },
+			claimSupported: { value: true, confidence },
+			contradictionFree: { value: true, confidence },
+		};
+		return {
+			provenance: {
+				version: SEMANTIC_ASSESSMENT_VERSION,
+				strategy: "pi_classifier",
+				provider: "test",
+				model: "semantic-fixture",
+				promptVersion: EVIDENCE_PROMPT_VERSION,
+				inputHash,
+				assessedAt: now,
+			},
+			inputHash,
+			...deriveEvidenceSemanticResult(judgments),
+			contract: structuredClone(input.contract),
+			judgments,
+		};
+	}
 	return {
 		provenance: {
 			version: SEMANTIC_ASSESSMENT_VERSION,
@@ -106,7 +136,12 @@ export function fakeSemanticRuntime(): Pick<
 					| { title?: string; steps?: TaskStepInput[] }
 					| undefined;
 				for (const name of Object.keys(context.questions)) {
-					if (name === "passing_evidence_supported") {
+					if (
+						name === "actualObservation" ||
+						name === "sourceTraceable" ||
+						name === "claimSupported" ||
+						name === "contradictionFree"
+					) {
 						answers[name] = { type: "bool", probability: 0.95 };
 						continue;
 					}

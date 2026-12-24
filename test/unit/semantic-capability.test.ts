@@ -196,6 +196,32 @@ describe("semantic capability diagnostics", () => {
 		expect(branch).toEqual(before);
 	});
 
+	it("sends only one synthetic semantic assessment during the live probe", async () => {
+		let calls = 0;
+		const ctx = context({
+			model: { provider: "omp", id: "current" },
+			runEphemeralTurn: async () => {
+				calls += 1;
+				const payload = planPayload();
+				const step = payload.steps[0];
+				if (step) {
+					step.outputCount = { value: "one", confidence: 0.55 };
+				}
+				return { replyText: JSON.stringify(payload) };
+			},
+		});
+
+		const result = await createSemanticCapabilityMonitor().doctor(ctx, {
+			live: true,
+		});
+
+		expect(calls).toBe(1);
+		expect(result.liveProbe).toMatchObject({
+			status: "passed",
+			strategy: "omp_ephemeral",
+		});
+	});
+
 	it("makes unavailable and failed diagnostics actionable", async () => {
 		const report = await inspectSemanticCapabilities(context());
 		const result = await createSemanticCapabilityMonitor().doctor(context(), {

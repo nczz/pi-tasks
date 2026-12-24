@@ -303,6 +303,7 @@ async function runSemanticLiveProbe(
 				],
 			},
 			ctx.signal,
+			{ recheckLowConfidence: false },
 		);
 		const provenance = result.assessment.provenance;
 		return {

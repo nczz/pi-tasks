@@ -72,6 +72,10 @@ export interface SemanticChoiceJudgment<
 
 export type PlanSemanticDecision = "atomic" | "needs_breakdown" | "rejected";
 
+export interface SemanticStepRecheck {
+	provenance: SemanticAssessmentProvenance;
+}
+
 export interface StepSemanticAssessment {
 	index: number;
 	inputHash: string;
@@ -83,6 +87,7 @@ export interface StepSemanticAssessment {
 	hiddenSubtasks: SemanticBooleanJudgment;
 	confidence: number;
 	issues: string[];
+	recheck?: SemanticStepRecheck;
 }
 
 export interface PlanSemanticAssessment {
@@ -95,12 +100,33 @@ export type EvidenceSemanticDecision =
 	| "unsupported"
 	| "uncertain";
 
+export const EVIDENCE_CONTRACT_VERSION = 1;
+
+export interface StepEvidenceContract {
+	version: typeof EVIDENCE_CONTRACT_VERSION;
+	id: string;
+	stepId: string;
+	claim: string;
+	observationRequirement: string;
+	criterionIds: string[];
+	verificationHints: string[];
+}
+
+export interface EvidenceSemanticJudgments {
+	actualObservation: SemanticBooleanJudgment;
+	sourceTraceable: SemanticBooleanJudgment;
+	claimSupported: SemanticBooleanJudgment;
+	contradictionFree: SemanticBooleanJudgment;
+}
+
 export interface EvidenceSemanticAssessment {
 	provenance: SemanticAssessmentProvenance;
 	inputHash: string;
 	decision: EvidenceSemanticDecision;
 	confidence: number;
 	issues: string[];
+	contract?: StepEvidenceContract;
+	judgments?: EvidenceSemanticJudgments;
 }
 
 export interface TaskEvidence {
@@ -171,6 +197,7 @@ export interface TaskStep {
 	evidenceRequired: boolean;
 	allowedActions: string[];
 	planQuality: PlanQuality;
+	evidenceContract?: StepEvidenceContract;
 	semanticAssessment?: StepSemanticAssessment;
 	note?: string;
 	startedAt?: string;
@@ -261,6 +288,7 @@ export interface TaskResumeContext {
 	currentStepLineage: TaskResumeStep[];
 	expectedOutput?: string;
 	evidenceRequired?: boolean;
+	evidenceContract?: StepEvidenceContract;
 	evidenceIds: string[];
 	criterionIds: string[];
 	allowedActions: string[];

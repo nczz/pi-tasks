@@ -7,6 +7,7 @@ import {
 	type TaskEvent,
 } from "../../src/model.ts";
 import type {
+	ClassifierAnswer,
 	ExtensionAPI,
 	ExtensionContext,
 	ToolDefinition,
@@ -14,7 +15,7 @@ import type {
 import { hasBlockingFailedEvidence } from "../../src/reducer.ts";
 import { createTaskRuntimeStore } from "../../src/store.ts";
 import { registerTaskTools } from "../../src/tools.ts";
-import { fakeSemanticRuntime } from "./semantic-fixture.ts";
+import { fakeSemanticRuntime, fakeUsage } from "./semantic-fixture.ts";
 
 interface ToolSchema {
 	type?: string;
@@ -141,6 +142,188 @@ describe("registered task tools", () => {
 		expect(evidence.description).toContain(
 			"Use task_evidence for tests, commands, reviews, files, dogfood, or explicit user acceptance.",
 		);
+	});
+
+	it("prints a rejection error once in Recovery output", async () => {
+		const { tools, ctx, entries } = createHarness();
+		const plan = requireTool(tools, "task_plan");
+		const rejected = await execute(
+			plan,
+			{
+				title: "Bad plan",
+				objective: "Reject a nonspecific plan step",
+				acceptance_criteria: ["Rejection is reported once"],
+				plan_steps: [
+					{
+						text: "Do the thing",
+						expectedOutput: "Thing is done",
+					},
+				],
+			},
+			ctx,
+		);
+		const text = rejected.content[0]?.text ?? "";
+		expect(rejected.isError).toBe(true);
+		expect(text).not.toContain("\n- reason:");
+		expect(text.match(/failed semantic assessment/g)).toHaveLength(1);
+		expect(text).toContain("specific=false (0.95)");
+		expect(text).toContain("actionCount=one (0.95)");
+		expect(text).toContain("outputCount=one (0.95)");
+		expect(text).toContain("verificationCount=one (0.95)");
+		expect(text).toContain("hiddenSubtasks=false (0.95)");
+		expect(entries).toHaveLength(0);
+	});
+
+	it("persists a rechecked low-confidence plan step with isolated provenance", async () => {
+		let calls = 0;
+		const { tools, ctx, entries, store } = createHarness({
+			semanticRuntime: {
+				model: { id: "semantic-fixture", provider: "test" },
+				modelRegistry: {
+					getAvailableOfType: async () => [
+						{
+							id: "semantic-fixture",
+							provider: "test",
+							type: "classifier" as const,
+						},
+					],
+					classify: async (_model, classifierContext) => {
+						calls += 1;
+						const answers: Record<string, ClassifierAnswer> = {};
+						for (const name of Object.keys(classifierContext.questions)) {
+							if (name.endsWith("_specific")) {
+								answers[name] = { type: "bool", probability: 0.96 };
+							} else if (name.endsWith("_hidden_subtasks")) {
+								answers[name] = { type: "bool", probability: 0.04 };
+							} else {
+								answers[name] = {
+									type: "choice",
+									choice: "one",
+									confidence: calls === 1 ? 0.55 : 0.94,
+									probabilities: {
+										one: calls === 1 ? 0.55 : 0.94,
+										multiple: 0.03,
+										unclear: 0.2,
+									},
+								};
+							}
+						}
+						return {
+							provider: "test",
+							model: "semantic-fixture",
+							answers,
+							usage: fakeUsage,
+							stopReason: "stop" as const,
+							timestamp: Date.parse("2026-10-29T00:00:00.000Z"),
+						};
+					},
+				},
+			},
+		});
+		const plan = requireTool(tools, "task_plan");
+		const result = await execute(
+			plan,
+			{
+				title: "Retry plan",
+				objective: "Persist one isolated low-confidence retry",
+				acceptance_criteria: ["Retried step is persisted"],
+				plan_steps: [
+					{
+						text: "Inspect src/model.ts",
+						expectedOutput: "One model.ts inspection",
+						allowedActions: ["read src/model.ts"],
+					},
+				],
+			},
+			ctx,
+		);
+
+		expect(result.isError).not.toBe(true);
+		expect(calls).toBe(2);
+		expect(entries).toHaveLength(1);
+		expect(entries[0]?.version).toBe(2);
+		expect(
+			store.getState().tasks.T1?.planSteps[0]?.semanticAssessment?.recheck
+				?.provenance.strategy,
+		).toBe("pi_classifier");
+	});
+
+	it("reports all five judgment diagnostics after a recheck stays low-confidence", async () => {
+		const { tools, ctx, entries } = createHarness({
+			semanticRuntime: {
+				model: { id: "semantic-fixture", provider: "test" },
+				modelRegistry: {
+					getAvailableOfType: async () => [
+						{
+							id: "semantic-fixture",
+							provider: "test",
+							type: "classifier" as const,
+						},
+					],
+					classify: async (_model, classifierContext) => {
+						const answers: Record<string, ClassifierAnswer> = {};
+						for (const name of Object.keys(classifierContext.questions)) {
+							if (name.endsWith("_specific")) {
+								answers[name] = { type: "bool", probability: 0.96 };
+							} else if (name.endsWith("_hidden_subtasks")) {
+								answers[name] = { type: "bool", probability: 0.04 };
+							} else if (name.endsWith("_output_count")) {
+								answers[name] = {
+									type: "choice",
+									choice: "one",
+									confidence: 0.55,
+									probabilities: {
+										one: 0.55,
+										multiple: 0.2,
+										unclear: 0.25,
+									},
+								};
+							} else {
+								answers[name] = {
+									type: "choice",
+									choice: "one",
+									confidence: 0.94,
+									probabilities: { one: 0.94, multiple: 0.03, unclear: 0.03 },
+								};
+							}
+						}
+						return {
+							provider: "test",
+							model: "semantic-fixture",
+							answers,
+							usage: fakeUsage,
+							stopReason: "stop" as const,
+							timestamp: Date.parse("2026-10-29T00:00:00.000Z"),
+						};
+					},
+				},
+			},
+		});
+		const plan = requireTool(tools, "task_plan");
+		const rejected = await execute(
+			plan,
+			{
+				title: "Low-confidence plan",
+				objective: "Report all five judgments",
+				acceptance_criteria: ["Rejection lists every judgment"],
+				plan_steps: [
+					{
+						text: "Inspect src/model.ts",
+						expectedOutput: "One model.ts inspection",
+					},
+				],
+			},
+			ctx,
+		);
+		const text = rejected.content[0]?.text ?? "";
+		expect(rejected.isError).toBe(true);
+		expect(entries).toHaveLength(0);
+		expect(text).toContain("specific=true (0.96)");
+		expect(text).toContain("actionCount=one (0.94)");
+		expect(text).toContain("outputCount=one (0.55)");
+		expect(text).toContain("verificationCount=one (0.94)");
+		expect(text).toContain("hiddenSubtasks=false (0.96)");
+		expect(text).not.toContain("\n- reason:");
 	});
 
 	it("removes caller-authored semantic judgments from plan schemas", () => {
@@ -1079,6 +1262,188 @@ describe("registered task tools", () => {
 		expect(store.getState().tasks.T1?.currentStep).toBe("Run package dry-run");
 	});
 
+	it("binds omitted evidence links to the current compact evidence contract", async () => {
+		const { tools, ctx, store } = createHarness();
+		await execute(
+			requireTool(tools, "task_plan"),
+			{
+				title: "Compact evidence context",
+				objective:
+					"Record one observed result without reconstructing task links",
+				acceptance_criteria: ["The current step receives the evidence"],
+				plan_steps: [
+					{
+						text: "Run the focused parser test",
+						expectedOutput: "The focused parser test reports one pass",
+						evidenceRequired: true,
+						allowedActions: ["vitest parser"],
+					},
+				],
+			},
+			ctx,
+		);
+		const result = await execute(
+			requireTool(tools, "task_evidence"),
+			{
+				task_id: "T1",
+				type: "test",
+				level: "unit_test",
+				passed: "true",
+				summary: "The focused parser test reported one pass",
+				references: ["vitest parser"],
+				quality: {
+					source: "vitest",
+					reproducible: true,
+					verifier: "tool",
+					command: "vitest parser",
+					artifactRefs: ["vitest parser"],
+					observedOutput: "1 test passed",
+				},
+			},
+			ctx,
+		);
+		expect(result.isError).not.toBe(true);
+		const task = store.getState().tasks.T1;
+		expect(task?.planSteps[0]?.evidenceIds).toEqual(["E1"]);
+		expect(task?.acceptanceCriteria[0]?.evidenceIds).toEqual(["E1"]);
+		expect(task?.evidence[0]?.semanticAssessment).toMatchObject({
+			contract: {
+				id: "T1-S1-V1",
+				stepId: "T1-S1",
+				claim: "The focused parser test reports one pass",
+			},
+			judgments: {
+				actualObservation: { value: true },
+				sourceTraceable: { value: true },
+				claimSupported: { value: true },
+				contradictionFree: { value: true },
+			},
+		});
+	});
+
+	it("explains semantic evidence rejections and persists only the supported recheck for replay", async () => {
+		const { tools, entries, ctx, store } = createHarness();
+		await execute(
+			requireTool(tools, "task_plan"),
+			{
+				title: "Evidence recheck",
+				objective: "Verify the test result",
+				acceptance_criteria: ["Tests passed"],
+				plan_steps: [
+					{
+						text: "Run the test suite",
+						expectedOutput: "Test report",
+						evidenceRequired: true,
+					},
+				],
+			},
+			ctx,
+		);
+		const evidence = requireTool(tools, "task_evidence");
+		const params = {
+			task_id: "T1",
+			type: "test",
+			level: "unit_test",
+			passed: "true",
+			summary: "private claim",
+			references: ["private report"],
+			step_ids: ["T1-S1"],
+			quality: {
+				source: "vitest",
+				reproducible: true,
+				verifier: "tool",
+				artifactRefs: ["private report"],
+				observedOutput: "private observation",
+			},
+		};
+		const ompRejection = await execute(evidence, params, {
+			...ctx,
+			modelRegistry: {},
+			runEphemeralTurn: async () => ({
+				replyText: JSON.stringify({
+					judgments: {
+						actualObservation: { value: true, confidence: 0.9 },
+						sourceTraceable: { value: true, confidence: 0.9 },
+						claimSupported: { value: true, confidence: 0.9 },
+						contradictionFree: { value: false, confidence: 0.9 },
+					},
+				}),
+			}),
+		});
+		expect(ompRejection.content[0]?.text.split("\n")[0]).toContain(
+			"contradictory_result",
+		);
+		let classifierCall = 0;
+		const classify = vi.fn(async (_model, classifierContext) => {
+			classifierCall += 1;
+			const answers = Object.fromEntries(
+				Object.keys(classifierContext.questions).map((name) => {
+					let probability = 0.95;
+					if (
+						(classifierCall === 1 || classifierCall === 2) &&
+						name === "actualObservation"
+					) {
+						probability = 0.5;
+					}
+					if (classifierCall === 3 && name === "claimSupported") {
+						probability = 0.05;
+					}
+					if (classifierCall === 4 && name === "actualObservation") {
+						probability = 0.5;
+					}
+					if (classifierCall === 5) probability = 0.7;
+					return [name, { type: "bool" as const, probability }];
+				}),
+			);
+			return {
+				provider: "test",
+				model: "semantic-fixture",
+				timestamp: Date.now(),
+				stopReason: "stop" as const,
+				usage: fakeUsage,
+				answers,
+			};
+		});
+		ctx.modelRegistry = { ...ctx.modelRegistry, classify };
+		for (const [decision, attempts] of [
+			["uncertain", 2],
+			["unsupported", 1],
+		] as const) {
+			const rejected = await execute(evidence, params, ctx);
+			expect(rejected.isError).toBe(true);
+			const diagnostic = rejected.content[0]?.text.split("\n")[0];
+			expect(diagnostic).toContain(decision);
+			expect(diagnostic).toMatch(/observ.*claim/i);
+			expect(diagnostic).not.toMatch(/missing_observation|private/);
+			expect(rejected.usage?.totalTokens).toBe(
+				attempts * fakeUsage.totalTokens,
+			);
+			expect(entries).toHaveLength(1);
+			expect(store.getState().tasks.T1?.evidence).toHaveLength(0);
+		}
+		const accepted = await execute(evidence, params, ctx);
+		expect(accepted.content[0]?.text).toContain("Recorded evidence E1");
+		expect(accepted.usage?.totalTokens).toBe(2 * fakeUsage.totalTokens);
+		expect(entries).toHaveLength(2);
+		expect(entries[1]).toMatchObject({
+			type: "task.evidence_added",
+			version: 2,
+			semanticAssessment: {
+				decision: "supported",
+				confidence: 0.7,
+				provenance: { promptVersion: expect.stringContaining("recheck") },
+			},
+		});
+		await execute(evidence, params, ctx);
+		const replayed = createTaskRuntimeStore();
+		replayed.replay(ctx.sessionManager.getBranch());
+		expect(replayed.getState().tasks.T1?.evidence).toHaveLength(1);
+		expect(replayed.getState().tasks.T1?.evidence).toEqual(
+			store.getState().tasks.T1?.evidence,
+		);
+		expect(classify).toHaveBeenCalledTimes(5);
+	});
+
 	it("does not consume evidence IDs when state changes during assessment", async () => {
 		const fixture = fakeSemanticRuntime();
 		const classify = fixture.modelRegistry?.classify;
@@ -1092,7 +1457,7 @@ describe("registered task tools", () => {
 				modelRegistry: {
 					...fixture.modelRegistry,
 					classify: async (model, classifierContext, options) => {
-						if ("passing_evidence_supported" in classifierContext.questions) {
+						if ("actualObservation" in classifierContext.questions) {
 							evidenceCalls += 1;
 							if (evidenceCalls === 1) {
 								started.resolve();

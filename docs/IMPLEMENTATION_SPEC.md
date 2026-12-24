@@ -277,7 +277,9 @@ Rules:
 - Before persistence, `task_plan` and `task_decompose` submit all candidate steps in one native-model semantic assessment. The model judges specificity, independent action count, independently observable output count, independent verification-method count, and hidden subtasks in the source language.
 - A conjunction, keyword, filename, punctuation, or text length does not determine atomicity. Multiple actions are independently executable operations that could be ordered, omitted, or verified separately.
 - High-confidence specific work with one action, output, and verification method and no hidden subtasks becomes `atomic`; valid multi-operation work becomes `needs_breakdown`; unclear, non-specific, or low-confidence work is rejected without persistence.
-- Every successful version 2 creation/decomposition event stores the typed assessment and provenance. Reducer replay validates the stored input hashes and decisions but never invokes a model. Version 1 history remains readable without retroactive inference.
+- A step rejected solely because the minimum of its five judgment confidences is below 0.70 is re-assessed once in isolation with only that step. Substantive rejections are not retried, the isolated attempt does not repeat, and the threshold remains 0.70. Rejection diagnostics name all five judgments with values and confidences.
+- Every accepted step deterministically receives a versioned compact evidence contract containing `${stepId}-V1`, the expected-output claim, an observation requirement, linked criteria, and existing verification hints. This derivation adds no model request and cannot add scope.
+- Every successful version 2 creation/decomposition event stores the typed assessment and provenance. Reducer replay validates the stored input hashes and decisions but never invokes a model. Optional recheck provenance and persisted evidence contracts are additive; version 1 history, older version 2 assessments, and snapshots without those fields remain readable without retroactive inference.
 - Plan creation and decomposition validate every submitted step before rejecting an event and report all invalid step numbers in one error without persisting partial state.
 - The first step is active when the task is activated.
 - Agents must complete or skip the current open step before advancing.
@@ -285,7 +287,7 @@ Rules:
 - Evidence-required steps cannot be marked `done` until linked evidence exists.
 - Skipping a step requires a reason or note.
 - Decomposition replaces a parent step with ordered child steps such as `T1-S1.1` and preserves parent traceability through `parentStepId`.
-- Step evidence should be linked with `task_evidence.step_ids`; criterion-only evidence is auto-linked to a step only when exactly one step matches the criterion.
+- Omitted `task_evidence.step_ids` and `criterion_ids` bind to the single current step and its evidence-contract criteria. Explicit links remain available for another target; criterion-only evidence is auto-linked only when exactly one step matches the criterion.
 - Step evidence is locked to the current open step. Attaching evidence to another step requires an explicit override reason.
 - Structural gates reject weak expected output, unknown criterion links, missing evidence requirements, or too many allowed actions independently of semantic assessment.
 
@@ -297,7 +299,7 @@ Version 2 semantic assessments persist:
 - native strategy: `pi_classifier`, `pi_chat`, or `omp_ephemeral`;
 - provider and model identifiers;
 - canonical input hash and assessment timestamp;
-- typed boolean/count judgments, confidence, bounded issues, and the derived decision.
+- typed boolean/count judgments, confidence, bounded issues, the derived decision, optional isolated recheck provenance, and optional compact evidence-contract context.
 
 Inference is allowed only while executing `task_plan`, `task_decompose`, or a
 passing `task_evidence` call. Session replay, restore, fork navigation, reducer
@@ -689,10 +691,13 @@ Parameters:
 Behavior:
 
 - validates deterministic evidence quality, text budgets, traceability, reproducibility, required artifacts, and observed output before any model call,
-- for `passed: true`, assesses whether the complete record contains a concrete observed result supporting the claim; commands, references, optimistic wording, and future expectations alone are not proof,
-- persists a validated semantic decision in the version 2 evidence event and returns native model usage when available,
-- rejects unsupported, uncertain, malformed, unavailable, failed, or aborted passing assessments without persistence; non-passing evidence does not require semantic inference,
-- links evidence to explicit step IDs when provided,
+- for `passed: true`, sends the evidence record plus its compact step contract to four independent judgments: `actualObservation`, `sourceTraceable`, `claimSupported`, and `contradictionFree`; commands, references, optimistic wording, and future expectations alone are not proof,
+- derives the final decision deterministically. A high-confidence false judgment is a substantive rejection; otherwise any judgment below 0.70 yields `uncertain`, and only four favorable judgments at or above 0.70 yield `supported`,
+- only after a valid uncertain Pi classifier result with no substantive rejection, asks the same classifier once for the low-confidence judgments only, using the same untrusted record and contract. No command is rerun and no other assessor handles this follow-up,
+- leaves initial support, substantive rejection, chat and OMP decisions alone. A failed, malformed or mismatched recheck preserves the original fail-closed result. A valid second result replaces only the targeted judgments,
+- persists the deciding prompt version, matching provider, model, input hash, contract, and typed judgments in the version 2 evidence assessment. Replay performs no model calls. Returns reported usage across both attempts and propagates cancellation,
+- rejects unsupported, still uncertain, malformed, unavailable, failed, or aborted passing assessments without persistence or evidence ID allocation. Semantic errors distinguish uncertainty from insufficient support without quoting evidence. Non-passing evidence does not require semantic inference,
+- resolves omitted step and criterion IDs from the single current-step evidence contract, while preserving explicit links for other targets,
 - exposes and enforces limits of 500 characters for `summary`, 1,000 for `quality.observedOutput`, and 300 for each reference, artifact reference, source, or command,
 - returns command/test/dogfood retry templates that preserve valid supplied values and replace missing or over-limit values with explicit caller-supplied placeholders rather than truncation,
 - rejects evidence linked to a non-current step unless `override_reason` is supplied,

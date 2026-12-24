@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+- Added deterministic per-step evidence contracts that reduce verification context to a stable claim, required observation, linked criteria, and verification hints.
+- Added typed passing-evidence judgments for actual observation, source traceability, claim support, and contradiction absence. Pi classifier assessments recheck only low-confidence axes once on the same model boundary; unsupported evidence is never retried.
+- Added a one-time isolated re-assessment for plan steps rejected only by classifier confidence below 0.70, including all five judgment values and confidences in semantic rejection diagnostics and optional persisted recheck provenance.
+
+### Changed
+- Bound omitted `task_evidence` step and criterion links to the current compact evidence contract while preserving explicit multi-link evidence.
+- Derived evidence decisions deterministically from validated typed judgments instead of accepting a model-authored final decision.
+- Removed the duplicate rejection reason from Recovery text while keeping the structured error reason in details.
+- Preserved replay compatibility for older version 1/2 semantic assessments without evidence contracts, typed judgments, or recheck metadata and for legacy low-confidence issue wording.
+
 ## [0.3.3] - 2026-12-20
 
 ### Fixed
