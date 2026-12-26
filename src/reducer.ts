@@ -282,13 +282,39 @@ function decomposeStep(
 	return state;
 }
 
+type TaskUpdateBlocker = NonNullable<
+	Extract<TaskEvent, { type: "task.updated" }>["blocker"]
+>;
+
+function normalizeTaskUpdateBlocker(
+	blocker: TaskUpdateBlocker | undefined,
+): TaskUpdateBlocker | undefined {
+	if (!blocker) return undefined;
+	const reason = blocker.reason.trim();
+	const neededToUnblock = blocker.neededToUnblock.trim();
+	// Some hosts serialize an unselected optional object with empty strings.
+	if (!reason && !neededToUnblock) return undefined;
+	if (!reason) throw new TaskTransitionError("Blocker reason is required");
+	if (!neededToUnblock) {
+		throw new TaskTransitionError("Blocker neededToUnblock is required");
+	}
+	return { ...blocker, reason, neededToUnblock };
+}
+
 function updateTask(
 	state: TaskState,
 	event: Extract<TaskEvent, { type: "task.updated" }>,
 ): TaskState {
 	const task = requireTask(state, event.taskId);
 	const previousStatus = task.status;
-	if (event.status) validateStatusTransition(task, event.status, event);
+	const blocker = normalizeTaskUpdateBlocker(event.blocker);
+	if (blocker && (event.status ?? task.status) !== "blocked") {
+		throw new TaskTransitionError(
+			"Adding a blocker requires task status blocked",
+		);
+	}
+	if (event.status)
+		validateStatusTransition(task, event.status, event, blocker);
 	if (event.stepId || event.stepStatus) updatePlanStep(task, event);
 	recordScopeSignal(task, event);
 	if (event.progress !== undefined)
@@ -298,13 +324,13 @@ function updateTask(
 		task.currentStep = event.currentStep;
 	}
 	if (event.nextAction !== undefined) task.nextAction = event.nextAction;
-	if (event.blocker) {
+	if (blocker) {
 		task.blockers.push({
 			id: `${task.id}-B${task.blockers.length + 1}`,
 			taskId: task.id,
-			reason: event.blocker.reason,
-			blockedBy: event.blocker.blockedBy,
-			neededToUnblock: event.blocker.neededToUnblock,
+			reason: blocker.reason,
+			blockedBy: blocker.blockedBy,
+			neededToUnblock: blocker.neededToUnblock,
 			since: event.createdAt,
 		});
 	}
@@ -1467,6 +1493,7 @@ function validateStatusTransition(
 		TaskEvent,
 		{ type: "task.updated" | "task.completed" | "task.cancelled" }
 	>,
+	blocker?: TaskUpdateBlocker,
 ): void {
 	const current = task.status;
 	if (current === nextStatus) return;
@@ -1498,11 +1525,7 @@ function validateStatusTransition(
 	) {
 		throw new TaskTransitionError("Cancelling a task requires a reason");
 	}
-	if (
-		nextStatus === "blocked" &&
-		event.type === "task.updated" &&
-		!event.blocker
-	) {
+	if (nextStatus === "blocked" && event.type === "task.updated" && !blocker) {
 		throw new TaskTransitionError("Blocking a task requires blocker details");
 	}
 	if (

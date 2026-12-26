@@ -98,6 +98,7 @@ This project must align with the commercial-quality bar established by `pi-knowl
 - Evidence deduplication may reuse unresolved identical evidence, but a failed item resolved by a later valid `supersedes` pass cannot absorb a new regression.
 - A mutation is committed when `appendEntry()` returns. Later tool activation, default UI refresh, or observer failures must not report the committed mutation as rejected or recommend repeating it.
 - Blocked and review tasks remain selected for resume guidance; only terminal completion or cancellation clears the selected task.
+- Treat an all-blank optional blocker object from a host as omitted. Reject partially populated blockers, and never persist a blocker without a reason, an explicit unblock condition, and a blocked task status.
 
 
 ## Verification Rules

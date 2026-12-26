@@ -747,7 +747,7 @@ export function registerTaskTools(
 		name: "task_update",
 		label: "Task Update",
 		description:
-			"Update task progress, ordered plan step, status, next action, or blocker state.",
+			"Update task progress, ordered plan step, status, next action, or blocker state. Supply blocker only with status=blocked; omit an unused blocker object.",
 		promptSnippet:
 			"Update pi-tasks progress, current ordered step, next action, status, or blocker details",
 		promptGuidelines: [
@@ -759,7 +759,7 @@ export function registerTaskTools(
 			"Do not skip ahead; ordered plan steps must be completed or skipped in the displayed order.",
 			"Use activity with scope=within_step, scope_change, or off_plan to document meaningful work and drift; setting scope requires activity, and scope_change/off_plan also require scope_reason.",
 			"Use resolve_warnings to explicitly close scope drift warnings before task_complete.",
-			"Moving to blocked requires blocker details; unblocking requires a reason.",
+			"Moving to blocked requires non-empty blocker details; omit blocker entirely for every non-blocking update. Unblocking requires a reason.",
 		],
 		parameters: Type.Object({
 			task_id: Type.String(),

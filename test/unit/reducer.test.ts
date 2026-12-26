@@ -681,6 +681,53 @@ describe("task reducer", () => {
 		);
 	});
 
+	it("ignores an all-blank optional blocker object", () => {
+		const state = apply([
+			created(),
+			updated({
+				status: "active",
+				blocker: {
+					reason: "",
+					blockedBy: "environment",
+					neededToUnblock: "",
+				},
+			}),
+		]);
+		expect(state.tasks.T1.status).toBe("active");
+		expect(state.tasks.T1.blockers).toEqual([]);
+	});
+
+	it("rejects a partially blank blocker object", () => {
+		expect(() =>
+			apply([
+				created(),
+				updated({
+					blocker: {
+						reason: "Dependency is unavailable",
+						blockedBy: "dependency",
+						neededToUnblock: "",
+					},
+				}),
+			]),
+		).toThrow("Blocker neededToUnblock is required");
+	});
+
+	it("rejects a blocker that does not move or belong to a blocked task", () => {
+		expect(() =>
+			apply([
+				created(),
+				updated({
+					status: "active",
+					blocker: {
+						reason: "Dependency is unavailable",
+						blockedBy: "dependency",
+						neededToUnblock: "Dependency recovers",
+					},
+				}),
+			]),
+		).toThrow("Adding a blocker requires task status blocked");
+	});
+
 	it("adds evidence and satisfies criteria with passing evidence", () => {
 		const state = apply([created(), evidence()]);
 		expect(state.tasks.T1.evidence).toHaveLength(1);
