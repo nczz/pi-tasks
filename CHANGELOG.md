@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-26
+
+### Fixed
+- Continued evidence and decision IDs from committed records on the selected branch after restart, resume, and branch navigation instead of resetting process-local counters.
+- Recovered distinct legacy observations that reused an evidence ID under deterministic aliases without rewriting session events or weakening snapshot validation.
+- Quarantined ambiguous legacy evidence links, required explicit review before ordinary completion, and preserved failed-evidence lineage until a fresh explicit rerun supersedes it.
+- Deduplicated replay diagnostics already retained by a later checkpoint.
+- Ignored host-serialized all-blank optional blocker objects and rejected partially populated blockers, preventing empty blockers from producing contradictory resume guidance.
+
 ## [0.4.0] - 2026-12-24
 
 ### Added
