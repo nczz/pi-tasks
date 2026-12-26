@@ -180,7 +180,9 @@ Rules:
 - `passed: true` requires a non-`not_verified` level unless type is `note`.
 - non-note evidence requires at least one reference.
 - `test`, `command`, and `dogfood` evidence require observed output and artifact references.
+- an empty `quality.artifactRefs` array reuses nonblank top-level `references`; explicit artifact references take precedence.
 - `command` evidence also requires the command string.
+- `user_acceptance` is reproducible when another person can inspect the cited recorded reply; it does not require repeating the approval.
 - `external_unverified` is allowed but cannot satisfy release-grade evidence by itself.
 
 ### 5.4 Acceptance Criterion
@@ -690,6 +692,7 @@ Parameters:
 
 Behavior:
 
+- resolves an empty `quality.artifactRefs` array from nonblank `references` before deduplication, assessment, and persistence while preserving explicit artifacts,
 - validates deterministic evidence quality, text budgets, traceability, reproducibility, required artifacts, and observed output before any model call,
 - for `passed: true`, sends the evidence record plus its compact step contract to four independent judgments: `actualObservation`, `sourceTraceable`, `claimSupported`, and `contradictionFree`; commands, references, optimistic wording, and future expectations alone are not proof,
 - derives the final decision deterministically. A high-confidence false judgment is a substantive rejection; otherwise any judgment below 0.70 yields `uncertain`, and only four favorable judgments at or above 0.70 yield `supported`,

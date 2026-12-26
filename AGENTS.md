@@ -87,6 +87,7 @@ This project must align with the commercial-quality bar established by `pi-knowl
 
 - A non-atomic step at decomposition depth 4 must direct every guidance surface to an explicit `task_update` blocker; never recommend another decomposition, mark the step done, or create a successor automatically.
 - Evidence schemas and reducer validation must share the 500-character summary, 1,000-character observed-output, and 300-character reference/source/command limits. Rejected command, test, and dogfood evidence retries must preserve valid submitted values and use explicit caller-replacement placeholders for missing or over-limit values.
+- Resolve an empty `task_evidence` `quality.artifactRefs` array from `references` before deduplication, assessment, and persistence. Preserve explicit artifacts and reject the fallback when no nonblank reference exists.
 - When `task_evidence` omits step and criterion IDs, bind it deterministically to the single current-step evidence contract and that step's criteria. Explicit IDs remain authoritative for other targets, and current-step override rules still apply.
 - Supplying `task_update.scope` requires non-empty `activity`; `scope_change` and `off_plan` also require `scope_reason`. Those reducer rejections must recover with a corrected snake_case `task_update`, not the task's unrelated next action.
 - Native semantic assessment recovery must preserve deterministic structural gates and return a targeted retry when no model boundary succeeds; rejected assessment calls must not persist events or consume IDs.

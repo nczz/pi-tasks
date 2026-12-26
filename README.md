@@ -211,6 +211,14 @@ it adds no provider-specific generation and cannot invent scope. `task_focus`,
 step and criterion IDs, pi-tasks binds the evidence to the single current step
 and its criteria; explicit links remain available for other targets.
 
+If the same command or file backs both fields, pass `quality.artifactRefs: []`
+to reuse `references`. A nonempty `quality.artifactRefs` list takes precedence.
+
+`quality.reproducible` must be `true`: someone else must be able to check the
+observation. For `user_acceptance`, cite the recorded reply in `references`
+and describe how to check it in `quality.command`. The user need not repeat
+the approval.
+
 Passing evidence is classified into four independent judgments: an actual
 observation exists, its source is traceable, it supports the contract claim,
 and it contains no material contradiction. pi-tasks derives the final decision

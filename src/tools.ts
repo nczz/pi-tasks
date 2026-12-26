@@ -862,7 +862,7 @@ export function registerTaskTools(
 			"Attach criterion IDs when evidence proves specific acceptance criteria.",
 			"Attach step_ids when evidence proves specific atomic steps, especially when multiple steps share the same criterion.",
 			"When a passing rerun resolves prior linked failed evidence, set supersedes to the failed evidence IDs and link the rerun to the same step_ids/criterion_ids.",
-			"Always provide references plus quality.source, quality.reproducible, quality.verifier, quality.command, quality.artifactRefs, and quality.observedOutput; for non-command evidence, quality.command should name the verification action.",
+			"Always provide references plus quality.source, quality.reproducible, quality.verifier, quality.command, quality.artifactRefs, and quality.observedOutput; pass an empty artifactRefs array to reuse nonblank references, and for non-command evidence use quality.command to name the verification action.",
 		],
 		parameters: taskEvidenceParametersSchema(),
 		execute: async (_toolCallId, params, signal, _onUpdate, ctx) => {
@@ -1134,7 +1134,10 @@ function evidenceQualitySchema() {
 			maxLength: MAX_EVIDENCE_REFERENCE_LENGTH,
 			description: `Evidence source, at most ${MAX_EVIDENCE_REFERENCE_LENGTH} characters`,
 		}),
-		reproducible: Type.Boolean(),
+		reproducible: Type.Boolean({
+			description:
+				"Must be true: others can recheck the result. For user_acceptance, cite the recorded reply instead of asking again.",
+		}),
 		verifier: Type.Enum(["agent", "tool", "user", "external"] as const),
 		command: Type.String({
 			maxLength: MAX_EVIDENCE_REFERENCE_LENGTH,
@@ -1145,6 +1148,7 @@ function evidenceQualitySchema() {
 				maxLength: MAX_EVIDENCE_REFERENCE_LENGTH,
 				description: `Artifact reference, at most ${MAX_EVIDENCE_REFERENCE_LENGTH} characters`,
 			}),
+			{ description: "Pass [] to reuse nonblank top-level references." },
 		),
 		observedOutput: Type.String({
 			maxLength: MAX_EVIDENCE_OBSERVED_OUTPUT_LENGTH,
@@ -1180,8 +1184,13 @@ function resolveEvidenceParams(
 	state: TaskState,
 	params: TaskEvidenceParams,
 ): TaskEvidenceParams {
+	const quality =
+		params.quality.artifactRefs.length === 0 &&
+		params.references.some((reference) => reference.trim())
+			? { ...params.quality, artifactRefs: [...params.references] }
+			: params.quality;
 	const task = state.tasks[params.task_id];
-	if (!task) return params;
+	if (!task) return { ...params, quality };
 	const stepIds =
 		params.step_ids && params.step_ids.length > 0
 			? params.step_ids
@@ -1199,6 +1208,8 @@ function resolveEvidenceParams(
 			: linkedStep?.criterionIds;
 	return {
 		...params,
+		// Deduplication, assessment and persistence must see the same artifacts.
+		quality,
 		...(stepIds.length > 0 ? { step_ids: [...stepIds] } : {}),
 		...(criterionIds && criterionIds.length > 0
 			? { criterion_ids: [...criterionIds] }
