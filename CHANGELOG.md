@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-27
+
 ### Fixed
 - Reused nonblank top-level evidence references when `quality.artifactRefs` is empty, keeping deduplication, semantic assessment, persistence, and replay aligned without requiring duplicate inputs.
 - Clarified that reproducible user acceptance cites a recorded reply and verification action instead of asking the user to repeat approval.
