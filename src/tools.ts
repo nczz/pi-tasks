@@ -1145,6 +1145,7 @@ function evidenceQualitySchema() {
 				maxLength: MAX_EVIDENCE_REFERENCE_LENGTH,
 				description: `Artifact reference, at most ${MAX_EVIDENCE_REFERENCE_LENGTH} characters`,
 			}),
+			{ description: "Pass [] to reuse the top-level references." },
 		),
 		observedOutput: Type.String({
 			maxLength: MAX_EVIDENCE_OBSERVED_OUTPUT_LENGTH,
@@ -1199,6 +1200,12 @@ function resolveEvidenceParams(
 			: linkedStep?.criterionIds;
 	return {
 		...params,
+		// Deduplication, semantic assessment and replay must see the same artifacts.
+		quality:
+			params.quality?.artifactRefs?.length === 0 &&
+			params.references?.some((ref) => ref.trim())
+				? { ...params.quality, artifactRefs: [...params.references] }
+				: params.quality,
 		...(stepIds.length > 0 ? { step_ids: [...stepIds] } : {}),
 		...(criterionIds && criterionIds.length > 0
 			? { criterion_ids: [...criterionIds] }
