@@ -321,14 +321,18 @@ function updateTask(
 	return state;
 }
 
+// The prefix doubles as the stable resolve_warnings key across snapshots.
 const COLLISION_WARNING = "evidence_id_collision: ";
+
+function collisionKey(id: string, alias?: string): string {
+	return `${COLLISION_WARNING}${id} -> ${alias === undefined ? "" : `${alias}.`}`;
+}
 
 export function unresolvedEvidenceCollision(
 	task: Task,
 	id?: string,
 ): string | undefined {
-	const prefix =
-		id === undefined ? COLLISION_WARNING : `${COLLISION_WARNING}${id} -> `;
+	const prefix = id === undefined ? COLLISION_WARNING : collisionKey(id);
 	return task.warnings.find((warning) => warning.startsWith(prefix));
 }
 
@@ -358,13 +362,6 @@ function addEvidence(
 		event.stepIds ?? [],
 		event.criterionIds ?? [],
 	);
-	// A bare legacy reference cannot identify one of several earlier failures.
-	// Keep the event intact, but do not clear any of them pending review.
-	if (evidence.passed === true && evidence.supersedes?.length) {
-		evidence.supersedes = evidence.supersedes.filter(
-			(id) => !unresolvedEvidenceCollision(task, id),
-		);
-	}
 	const duplicate = findDuplicateEvidence(task, evidence);
 	if (duplicate) {
 		linkEvidenceToCriteria(task, duplicate, event.criterionIds ?? []);
@@ -395,7 +392,7 @@ function addEvidence(
 		while (used.has(`${original}~${suffix}`)) suffix++;
 		evidence.id = `${original}~${suffix}`;
 		task.warnings.push(
-			`${COLLISION_WARNING}${original} -> ${evidence.id}. Review links and use task_update.resolve_warnings before superseding ${original}.`,
+			`${collisionKey(original, evidence.id)} Review links and use task_update.resolve_warnings before superseding ${original}.`,
 		);
 	}
 	task.evidence.push(evidence);
@@ -486,15 +483,35 @@ function validateEvidenceStepLock(
 		);
 	}
 }
+
+// Keep the declared links for content deduplication, but only honor links
+// that predate a target's first unresolved collision. The first alias can
+// itself be a valid rerun of the only failure known at that point.
+export function effectiveSupersedes(
+	task: Task,
+	evidence: TaskEvidence,
+): string[] {
+	const links = evidence.supersedes ?? [];
+	if (!links.length || !task.warnings.length) return links;
+	return links.filter((id) => {
+		const conflict = unresolvedEvidenceCollision(task, id);
+		if (!conflict) return true;
+		for (const item of task.evidence) {
+			if (item.id === evidence.id) return true;
+			if (conflict.startsWith(collisionKey(id, item.id))) return false;
+		}
+		return false;
+	});
+}
+
 function validateEvidenceSupersedes(task: Task, evidence: TaskEvidence): void {
-	const supersededIds = evidence.supersedes ?? [];
-	if (supersededIds.length === 0) return;
+	if (!evidence.supersedes?.length) return;
 	if (evidence.passed !== true) {
 		throw new TaskTransitionError(
 			`Evidence ${evidence.id} must pass to supersede failed evidence`,
 		);
 	}
-	for (const supersededId of unique(supersededIds)) {
+	for (const supersededId of unique(effectiveSupersedes(task, evidence))) {
 		const superseded = requireEvidence(task, supersededId);
 		if (superseded.passed !== false) {
 			throw new TaskTransitionError(
@@ -1183,9 +1200,13 @@ function updatePlanStep(
 	for (const evidenceId of event.stepEvidenceIds ?? []) {
 		requireEvidence(task, evidenceId);
 	}
+	// The observation itself supplied authoritative step links. A later
+	// bare ID in an old step update must not pull in a different step's run.
 	const nextEvidenceIds = unique([
 		...currentStep.evidenceIds,
-		...(event.stepEvidenceIds ?? []),
+		...(event.stepEvidenceIds ?? []).filter(
+			(id) => !unresolvedEvidenceCollision(task, id),
+		),
 	]);
 	if (
 		event.stepStatus === "done" &&
@@ -1251,6 +1272,18 @@ function resolveTaskWarnings(task: Task, warnings: string[]): void {
 		const trimmed = warning.trim();
 		if (!trimmed) continue;
 		const before = task.warnings.length;
+		// Acknowledgement permits new explicit links. It must not retroactively
+		// validate ambiguous references from the old session.
+		if (
+			task.warnings.some(
+				(w) => w.startsWith(COLLISION_WARNING) && w.startsWith(trimmed),
+			)
+		) {
+			for (const evidence of task.evidence) {
+				if (evidence.supersedes?.length)
+					evidence.supersedes = effectiveSupersedes(task, evidence);
+			}
+		}
 		task.warnings = task.warnings.filter(
 			(existing) => existing !== trimmed && !existing.startsWith(trimmed),
 		);
@@ -1404,7 +1437,8 @@ function hasLaterSupersedingPass(
 	return task.evidence.some(
 		(candidate) =>
 			candidate.passed === true &&
-			(candidate.supersedes ?? []).includes(evidence.id) &&
+			candidate.supersedes?.length &&
+			effectiveSupersedes(task, candidate).includes(evidence.id) &&
 			Date.parse(candidate.createdAt) > Date.parse(evidence.createdAt) &&
 			(!scope || isEvidenceLinkedToScope(task, candidate.id, scope)),
 	);

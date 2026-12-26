@@ -367,6 +367,69 @@ describe("task state event hook", () => {
 		},
 	);
 
+	it("persists the existing ID when linking an observation to another criterion", async () => {
+		const { ctx, handlers, tools, branchEvents } = createHarness([
+			{ ...createEvent, acceptanceCriteria: ["First", "Second"] },
+			failedEvidence,
+		]);
+		await handlers.get("session_start")?.({}, ctx);
+		const { id: _id, ...observation } = failedEvidence.evidence;
+		const params = {
+			...observation,
+			task_id: "T1",
+			passed: "false",
+			criterion_ids: ["T1-AC2"],
+		};
+		await execute(tools.get("task_evidence"), params, ctx);
+		await execute(
+			tools.get("task_evidence"),
+			{ ...params, summary: "Distinct failure" },
+			ctx,
+		);
+		expect(branchEvents.slice(2)).toMatchObject([
+			{ evidence: { id: "E1" }, criterionIds: ["T1-AC2"] },
+			{ evidence: { id: "E2" } },
+		]);
+	});
+
+	it("rejects a live supersedes of ambiguous E1 before assessment", async () => {
+		const passed = {
+			...failedEvidence.evidence,
+			passed: true,
+			summary: "First pass",
+			quality: {
+				...failedEvidence.evidence.quality,
+				observedOutput: "1 passed",
+			},
+		};
+		const { id: _id, ...observation } = passed;
+		const { ctx, handlers, tools, branchEvents } = createHarness([
+			createEvent,
+			{ ...failedEvidence, evidence: passed },
+			{
+				...failedEvidence,
+				id: "reused",
+				evidence: { ...passed, summary: "Other pass" },
+			},
+		]);
+		await handlers.get("session_start")?.({}, ctx);
+		const result = await execute(
+			tools.get("task_evidence"),
+			{
+				...observation,
+				task_id: "T1",
+				passed: "true",
+				summary: "New check",
+				supersedes: ["E1"],
+			},
+			ctx,
+		);
+		expect(result.isError).toBe(true);
+		expect(result.content[0]?.text).toContain("evidence_id_collision: E1");
+		expect(result.usage).toBeUndefined();
+		expect(branchEvents).toHaveLength(3);
+	});
+
 	it("allocates decisions from the selected branch, not the previous session", async () => {
 		const { ctx, handlers, tools, branchEvents } = createHarness([createEvent]);
 		const params = {

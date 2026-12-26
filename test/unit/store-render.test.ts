@@ -139,7 +139,7 @@ function observation(
 	passed: boolean,
 	id = "E1",
 	supersedes: string[] = [],
-): TaskEvent {
+): Extract<TaskEvent, { type: "task.evidence_added" }> {
 	return {
 		version: 1,
 		id: `run-${second}`,
@@ -194,23 +194,101 @@ describe("store replay and render helpers", () => {
 		expect(formatTaskResume(state)).toContain("evidence_id_collision: E1");
 		expect(history).toEqual(original);
 
+		const ack = {
+			version: 1,
+			taskId: "T1",
+			source: "tool",
+			type: "task.updated",
+			id: "review",
+			createdAt: "2026-06-18T00:00:05.000Z",
+			resolveWarnings: ["evidence_id_collision:"],
+		} satisfies TaskEvent;
+		expect(
+			buildTaskResume(replay(...history, ack).state).verificationGaps,
+		).toContain("T1-S1 has failing evidence E1,E1~2");
 		const reviewed = replay(
 			...history,
-			{
-				version: 1,
-				taskId: "T1",
-				source: "tool",
-				type: "task.updated",
-				id: "review",
-				createdAt: "2026-06-18T00:00:05.000Z",
-				resolveWarnings: ["evidence_id_collision:"],
-			},
+			ack,
 			observation(6, true, "E3", ["E1", "E1~2"]),
 		);
 		expect(reviewed.malformedEvents).toEqual([]);
 		expect(buildTaskResume(reviewed.state).verificationGaps).toEqual([
 			"T1-S1 step pending",
 		]);
+	});
+
+	it("compares the declared supersedes links before quarantining ambiguous ones", () => {
+		const plain = observation(3, true, "E2");
+		const linked = observation(4, true, "E3", ["E1"]);
+		linked.evidence.summary = plain.evidence.summary;
+		const { state } = replay(
+			createEvent,
+			observation(1, false),
+			observation(2, false),
+			plain,
+			linked,
+		);
+		expect(state.tasks.T1?.evidence.map((item) => item.id)).toEqual([
+			"E1",
+			"E1~2",
+			"E2",
+			"E3",
+		]);
+		expect(buildTaskResume(state).verificationGaps).toContain(
+			"T1-S1 has failing evidence E1,E1~2",
+		);
+	});
+
+	it("still rejects a failed check claiming to supersede an ambiguous ID", () => {
+		const { malformedEvents } = replay(
+			createEvent,
+			observation(1, false),
+			observation(2, false),
+			observation(3, false, "E2", ["E1"]),
+		);
+		expect(malformedEvents[0]).toContain("must pass to supersede");
+	});
+
+	it("deduplicates retries of the first rerun that reused its target ID", () => {
+		const rerun = observation(2, true, "E1", ["E1"]);
+		const { state } = replay(createEvent, observation(1, false), rerun, {
+			...rerun,
+			id: "retry",
+		});
+		expect(state.tasks.T1?.evidence.map((item) => item.id)).toEqual([
+			"E1",
+			"E1~2",
+		]);
+	});
+
+	it("does not copy a previous step's failure into a recovered step", () => {
+		const steps = createEvent.planSteps ?? [];
+		const second = observation(4, true);
+		second.stepIds = ["T1-S2"];
+		const done = {
+			version: 1,
+			id: "first",
+			type: "task.updated",
+			taskId: "T1",
+			createdAt: "2026-06-18T00:00:03.000Z",
+			source: "tool",
+			stepId: "T1-S1",
+			stepStatus: "done",
+			stepEvidenceIds: ["E2"],
+		} satisfies TaskEvent;
+		const { state, malformedEvents } = replay(
+			{ ...createEvent, planSteps: [...steps, ...steps] },
+			observation(1, false),
+			observation(2, true, "E2", ["E1"]),
+			done,
+			second,
+			{ ...done, id: "second", stepId: "T1-S2", stepEvidenceIds: ["E1"] },
+		);
+		expect(malformedEvents).toEqual([]);
+		expect(state.tasks.T1?.planSteps[1]?.evidenceIds).toEqual(["E1~2"]);
+		expect(buildTaskResume(state).verificationGaps).not.toContain(
+			"T1-S2 has failing evidence E1",
+		);
 	});
 
 	it("requires review before accepting a completion with a reused passing ID", () => {
@@ -244,6 +322,12 @@ describe("store replay and render helpers", () => {
 		const result = replay(...history, complete);
 		expect(result.state.tasks.T1?.status).not.toBe("done");
 		expect(buildTaskResume(result.state).recommendedTool).toBe("task_update");
+		expect(buildTaskResume(result.state).minimumParams).toMatchObject({
+			task_id: "T1",
+			resolve_warnings: [
+				expect.stringContaining("evidence_id_collision: E1 ->"),
+			],
+		});
 		expect(result.malformedEvents[0]).toContain("evidence_id_collision");
 		const restored = replay(...history, complete, {
 			version: 1,

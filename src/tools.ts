@@ -31,6 +31,7 @@ import {
 	getStepEvidenceContract,
 	reduceTaskState,
 	TaskTransitionError,
+	unresolvedEvidenceCollision,
 } from "./reducer.ts";
 import {
 	buildTaskResume,
@@ -866,6 +867,28 @@ export function registerTaskTools(
 		parameters: taskEvidenceParametersSchema(),
 		execute: async (_toolCallId, params, signal, _onUpdate, ctx) => {
 			const evidenceParams = resolveEvidenceParams(store.getState(), params);
+			const draftEvent = evidenceEvent(
+				evidenceParams,
+				"semantic-preflight",
+				ctx,
+			);
+			const checkCollision = (usage?: ModelUsage) => {
+				const state = store.getState();
+				const task = state.tasks[evidenceParams.task_id];
+				if (!task) return;
+				for (const id of evidenceParams.supersedes ?? []) {
+					const warning = unresolvedEvidenceCollision(task, id);
+					if (warning)
+						return rejectedMutationResult(
+							new TaskTransitionError(warning),
+							state,
+							draftEvent,
+							usage,
+						);
+				}
+			};
+			const conflict = checkCollision();
+			if (conflict) return conflict;
 			const duplicate = findDuplicateEvidenceForParams(
 				store.getState().tasks[evidenceParams.task_id],
 				evidenceParams,
@@ -879,19 +902,14 @@ export function registerTaskTools(
 					buildTaskResume(store.getState()),
 				);
 			}
-			const parsedPassed = parsePassed(evidenceParams.passed);
-			const draftEvent = evidenceEvent(
-				evidenceParams,
-				"semantic-preflight",
-				ctx,
-			);
-			if (parsedPassed !== true) {
+			if (draftEvent.evidence.passed !== true) {
 				try {
 					reduceTaskState(store.getState(), draftEvent);
 				} catch (error) {
 					return rejectedMutationResult(error, store.getState(), draftEvent);
 				}
-				const evidenceId = idGenerator.next("E", store.getState());
+				const evidenceId =
+					duplicate?.id ?? idGenerator.next("E", store.getState());
 				return appendAndReport(
 					pi,
 					store,
@@ -910,6 +928,8 @@ export function registerTaskTools(
 			try {
 				const input = evidenceAssessmentInput(store.getState(), evidenceParams);
 				const run = await assessEvidenceSemantics(ctx, input, signal);
+				const currentConflict = checkCollision(run.usage);
+				if (currentConflict) return currentConflict;
 				const currentDuplicate = findDuplicateEvidenceForParams(
 					store.getState().tasks[evidenceParams.task_id],
 					evidenceParams,
@@ -946,7 +966,8 @@ export function registerTaskTools(
 						run.usage,
 					);
 				}
-				const evidenceId = idGenerator.next("E", store.getState());
+				const evidenceId =
+					currentDuplicate?.id ?? idGenerator.next("E", store.getState());
 				const event = evidenceEvent(
 					evidenceParams,
 					evidenceId,

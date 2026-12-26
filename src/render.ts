@@ -9,6 +9,7 @@ import {
 	type TaskStep,
 } from "./model.ts";
 import {
+	effectiveSupersedes,
 	getStepEvidenceContract,
 	hasBlockingFailedEvidence,
 	unresolvedEvidenceCollision,
@@ -122,10 +123,10 @@ export function formatTaskList(
 					`  - ${criterion.id} [${criterion.status}] ${compactDetail(criterion.text)}${criterion.evidenceIds.length ? ` evidence:${criterion.evidenceIds.join(",")}` : ""}`,
 			),
 			...task.evidence.map((item) => {
-				const supersedes =
-					item.supersedes && item.supersedes.length > 0
-						? `; supersedes:${item.supersedes.join(",")}`
-						: "";
+				const links = effectiveSupersedes(task, item);
+				const supersedes = links.length
+					? `; supersedes:${links.join(",")}`
+					: "";
 				return `  - ${item.id} evidence ${item.level} ${item.passed}: ${compactDetail(item.summary)}; source:${compactRef(item.quality.source)}; reproducible:${item.quality.reproducible}${supersedes}${item.references.length ? ` (${item.references.map(compactRef).join(", ")})` : ""}`;
 			}),
 		];
@@ -578,6 +579,10 @@ function getMinimumParams(
 				observedOutput: "<actual observed output>",
 			},
 		};
+	}
+	if (recommendedTool === "task_update" && !step) {
+		const warning = unresolvedEvidenceCollision(task);
+		if (warning) return { task_id: task.id, resolve_warnings: [warning] };
 	}
 	if (recommendedTool === "task_update" && step) {
 		return {
