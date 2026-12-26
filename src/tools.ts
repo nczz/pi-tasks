@@ -1134,7 +1134,10 @@ function evidenceQualitySchema() {
 			maxLength: MAX_EVIDENCE_REFERENCE_LENGTH,
 			description: `Evidence source, at most ${MAX_EVIDENCE_REFERENCE_LENGTH} characters`,
 		}),
-		reproducible: Type.Boolean(),
+		reproducible: Type.Boolean({
+			description:
+				"Must be true: others can recheck the result. For user_acceptance, cite the recorded reply instead of asking again.",
+		}),
 		verifier: Type.Enum(["agent", "tool", "user", "external"] as const),
 		command: Type.String({
 			maxLength: MAX_EVIDENCE_REFERENCE_LENGTH,

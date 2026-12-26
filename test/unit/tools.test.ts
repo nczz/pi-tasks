@@ -434,6 +434,12 @@ describe("registered task tools", () => {
 		expect(schema.properties?.references?.items?.maxLength).toBe(
 			MAX_EVIDENCE_REFERENCE_LENGTH,
 		);
+		expect(schema.properties?.quality?.properties?.reproducible).toMatchObject({
+			type: "boolean",
+			description: expect.stringMatching(
+				/must be true.*user_acceptance.*recorded reply/i,
+			),
+		});
 		expect(schema.properties?.quality?.properties?.source?.maxLength).toBe(
 			MAX_EVIDENCE_REFERENCE_LENGTH,
 		);
@@ -502,6 +508,51 @@ describe("registered task tools", () => {
 		expect(replayed.getState().tasks.T1.evidence).toEqual(
 			store.getState().tasks.T1.evidence,
 		);
+	});
+
+	it("explains how to recheck user_acceptance without accepting irreproducible evidence", async () => {
+		const { tools, entries, ctx } = createHarness({ dynamicTools: true });
+		await execute(
+			requireTool(tools, "task_plan"),
+			{
+				title: "Operator approval",
+				objective: "Confirm permission for one run",
+				acceptance_criteria: ["The operator approved one run"],
+				initial_steps: ["Check the operator's reply"],
+			},
+			ctx,
+		);
+		const evidence = requireTool(tools, "task_evidence");
+		const params = {
+			task_id: "T1",
+			type: "user_acceptance",
+			level: "external_unverified",
+			summary: "The operator approved one run",
+			passed: "true",
+			references: ["session:reply-1"],
+			quality: {
+				source: "ask_user",
+				reproducible: false,
+				verifier: "user",
+				command: "Read reply-1 in the session",
+				artifactRefs: ["session:reply-1"],
+				observedOutput: "One run approved",
+			},
+		};
+
+		const rejected = await execute(evidence, params, ctx);
+		expect(rejected.isError).toBe(true);
+		expect(rejected.content[0]?.text).toContain("cite the recorded reply");
+		expect(rejected.content[0]?.text).toContain("quality.reproducible");
+		expect(entries).toHaveLength(1);
+
+		const accepted = await execute(
+			evidence,
+			{ ...params, quality: { ...params.quality, reproducible: true } },
+			ctx,
+		);
+		expect(accepted.content[0]?.text).toContain("Recorded evidence E1");
+		expect(entries).toHaveLength(2);
 	});
 
 	it("returns a copyable task_evidence example after quality rejection", async () => {

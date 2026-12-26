@@ -1711,8 +1711,13 @@ function validateEvidenceQualityScore(evidence: TaskEvidence): void {
 function getEvidenceQualityIssues(evidence: TaskEvidence): string[] {
 	const issues: string[] = [];
 	if (!evidence.quality.source.trim()) issues.push("source is required");
-	if (!evidence.quality.reproducible)
-		issues.push("evidence must be reproducible");
+	if (!evidence.quality.reproducible) {
+		issues.push(
+			evidence.type === "user_acceptance"
+				? "evidence must be reproducible: cite the recorded reply and describe how to verify it before setting quality.reproducible to true"
+				: "evidence must be reproducible",
+		);
+	}
 	if (evidence.quality.artifactRefs.length === 0)
 		issues.push("artifactRefs are required");
 	if (
