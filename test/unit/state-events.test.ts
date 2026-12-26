@@ -44,6 +44,33 @@ const createEvent: TaskEvent = {
 	activate: true,
 };
 
+const failedEvidence = {
+	version: 1,
+	id: "first-run",
+	type: "task.evidence_added",
+	taskId: "T1",
+	createdAt: "2026-07-21T00:00:01.000Z",
+	source: "tool",
+	stepIds: ["T1-S1"],
+	criterionIds: ["T1-AC1"],
+	evidence: {
+		id: "E1",
+		type: "test",
+		level: "unit_test",
+		passed: false,
+		summary: "Initial test failed",
+		references: ["test.log"],
+		quality: {
+			source: "vitest",
+			reproducible: true,
+			verifier: "tool",
+			command: "npm test",
+			artifactRefs: ["test.log"],
+			observedOutput: "1 failed",
+		},
+	},
+} satisfies TaskEvent;
+
 const mutationPlanParams: Record<string, unknown> = {
 	title: "Mutation hook",
 	objective: "Verify mutation publication",
@@ -302,6 +329,65 @@ describe("task state event hook", () => {
 			reason: "task_mutation",
 			state: { activeTaskId: "T1" },
 		});
+	});
+
+	it.each(["false", "true"])(
+		"continues committed evidence IDs after restart (passed=%s)",
+		async (passed) => {
+			const { ctx, handlers, tools, branchEvents, emitted } = createHarness([
+				createEvent,
+				failedEvidence,
+			]);
+			await handlers.get("session_start")?.({}, ctx);
+			expect(emitted.at(-1)?.state.tasks.T1?.evidence).toMatchObject([
+				{ id: "E1" },
+			]);
+			await execute(
+				tools.get("task_evidence"),
+				{
+					task_id: "T1",
+					type: "test",
+					level: "unit_test",
+					summary: "Second test run",
+					passed,
+					references: ["test.log"],
+					quality: {
+						...failedEvidence.evidence.quality,
+						observedOutput: passed === "true" ? "1 passed" : "1 failed",
+					},
+				},
+				ctx,
+			);
+			expect(branchEvents.at(-1)).toMatchObject({ evidence: { id: "E2" } });
+			expect(emitted.at(-1)?.state.tasks.T1?.planSteps[0]?.evidenceIds).toEqual(
+				["E1", "E2"],
+			);
+			await execute(tools.get("task_checkpoint"), {}, ctx);
+			expect(branchEvents.at(-1)?.type).toBe("task.snapshot");
+		},
+	);
+
+	it("allocates decisions from the selected branch, not the previous session", async () => {
+		const { ctx, handlers, tools, branchEvents } = createHarness([createEvent]);
+		const params = {
+			task_id: "T1",
+			question: "Retry?",
+			decision: "Yes",
+			decided_by: "user",
+		};
+		await handlers.get("session_start")?.({}, ctx);
+		await execute(tools.get("task_decision"), params, ctx);
+		const first = branchEvents.at(-1);
+		if (first?.type !== "task.decision_recorded")
+			throw new Error("Missing decision");
+		branchEvents[1] = { ...first, decision: { ...first.decision, id: "D9" } };
+		await handlers.get("session_switch")?.({}, ctx);
+		await execute(tools.get("task_decision"), params, ctx);
+		expect(branchEvents.at(-1)).toMatchObject({ decision: { id: "D10" } });
+		branchEvents.splice(1);
+		await handlers.get("session_tree")?.({}, ctx);
+		await execute(tools.get("task_decision"), params, ctx);
+		expect(branchEvents.at(-1)).toMatchObject({ decision: { id: "D1" } });
 	});
 
 	it("publishes compaction snapshots after persisting them", async () => {

@@ -891,7 +891,7 @@ export function registerTaskTools(
 				} catch (error) {
 					return rejectedMutationResult(error, store.getState(), draftEvent);
 				}
-				const evidenceId = idGenerator.next("E");
+				const evidenceId = idGenerator.next("E", store.getState());
 				return appendAndReport(
 					pi,
 					store,
@@ -946,7 +946,7 @@ export function registerTaskTools(
 						run.usage,
 					);
 				}
-				const evidenceId = idGenerator.next("E");
+				const evidenceId = idGenerator.next("E", store.getState());
 				const event = evidenceEvent(
 					evidenceParams,
 					evidenceId,
@@ -997,7 +997,7 @@ export function registerTaskTools(
 			impact: Type.Optional(Type.String()),
 		}),
 		execute: async (_toolCallId, params, _signal, _onUpdate, ctx) => {
-			const decisionId = idGenerator.next("D");
+			const decisionId = idGenerator.next("D", store.getState());
 			const decision: Omit<TaskDecision, "taskId" | "createdAt"> = {
 				id: decisionId,
 				question: params.question,
