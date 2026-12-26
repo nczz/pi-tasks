@@ -450,6 +450,9 @@ describe("registered task tools", () => {
 			schema.properties?.quality?.properties?.artifactRefs?.items?.maxLength,
 		).toBe(MAX_EVIDENCE_REFERENCE_LENGTH);
 		expect(
+			schema.properties?.quality?.properties?.artifactRefs?.description,
+		).toMatch(/reuse nonblank top-level references/i);
+		expect(
 			schema.properties?.quality?.properties?.observedOutput?.maxLength,
 		).toBe(MAX_EVIDENCE_OBSERVED_OUTPUT_LENGTH);
 	});
