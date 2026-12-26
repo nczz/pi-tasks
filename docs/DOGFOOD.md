@@ -1351,3 +1351,27 @@ Adversarial and installed-package checks:
 - `/tasks detail` rendered decision `D1`, blocker `T1-B1`, its environment source, and the exact unblock condition.
 - A clean `pi-tasks-0.4.0.tgz` install imported successfully. Its installed `dist/index.js` runtime executed the package-version command, recorded `E1`, automatically bound `T1-S1` and `T1-AC1`, and completed task `T1` with observed version `0.4.0`.
 - The automated release gate passed 164 unit tests, 7 native Pi SDK 1.10.0 extension tests, strict typecheck, Biome, build, source/dist imports, package dry-run, clean tarball install/import, and dependency audit.
+
+## 0.4.1 Replay-Safe Record IDs Dogfood (2026-12-26)
+
+Automated release gate:
+
+- `npm ci` completed from the checked-out pull request branch.
+- `npm run release:check` passed strict typecheck, Biome, 179 unit tests, 7 native extension tests against Pi SDK 1.10.0, build, source and dist imports, `npm pack --dry-run`, clean `pi-tasks-0.4.1.tgz` install/import, and the dependency audit.
+- Focused reducer, tool, state-event, and store/render regressions passed 123 tests after the host blocker normalization correction.
+
+Real-host restart and branch checks:
+
+- Pi `1.10.0` with `openai-codex/gpt-5.6-sol` recorded failed observation `E1`, restarted on the same session, recorded distinct failed observation `E2` and decision `D1`, checkpointed both records, then forked the session and allocated `E3`.
+- Oh My Pi `19.8.14` with `openai-codex/gpt-5.6-sol` used `omp_ephemeral`, recorded `E1`, restarted on the same session, allocated `E2` and `D1`, and checkpointed the restored task.
+- Interactive `/tasks doctor` reported `READY via Pi chat` and `READY via OMP ephemeral`. Explicit `/tasks doctor live` passed through each native boundary and reported unchanged task state.
+- Interactive `/tasks` rendered the restored active tasks. `/quit` exited with code 0 on both hosts.
+
+Recovery and weak-model checks:
+
+- Synthetic replay tests retained distinct legacy same-task observations as `E1`, `E1~2`, and later aliases, preserved retry deduplication, quarantined ambiguous links, blocked ordinary completion before review, and restored valid checkpoints.
+- The English Pi and Traditional Chinese OMP fixed prompts accepted ordinary read wording, exposed the current evidence contract, rejected future-expectation evidence, ran the declared package-version command, and accepted the observed `0.4.1` result.
+- The initial Traditional Chinese run exposed that OMP may serialize an unused optional blocker object with empty strings. That payload created contradictory blocked guidance. The reducer now treats an all-blank optional blocker as omitted, rejects partial blockers, and requires meaningful blockers to belong to a blocked task. The same real OMP prompt then completed without an empty blocker or contradictory guidance.
+- A clean installed-package Pi smoke loaded `node_modules/pi-tasks/dist/index.js`, created active `T1`, recorded `E1`, checkpointed, and listed the persisted task.
+
+No npm publication was performed. npm publication remains a manual maintainer action.

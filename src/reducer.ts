@@ -282,13 +282,39 @@ function decomposeStep(
 	return state;
 }
 
+type TaskUpdateBlocker = NonNullable<
+	Extract<TaskEvent, { type: "task.updated" }>["blocker"]
+>;
+
+function normalizeTaskUpdateBlocker(
+	blocker: TaskUpdateBlocker | undefined,
+): TaskUpdateBlocker | undefined {
+	if (!blocker) return undefined;
+	const reason = blocker.reason.trim();
+	const neededToUnblock = blocker.neededToUnblock.trim();
+	// Some hosts serialize an unselected optional object with empty strings.
+	if (!reason && !neededToUnblock) return undefined;
+	if (!reason) throw new TaskTransitionError("Blocker reason is required");
+	if (!neededToUnblock) {
+		throw new TaskTransitionError("Blocker neededToUnblock is required");
+	}
+	return { ...blocker, reason, neededToUnblock };
+}
+
 function updateTask(
 	state: TaskState,
 	event: Extract<TaskEvent, { type: "task.updated" }>,
 ): TaskState {
 	const task = requireTask(state, event.taskId);
 	const previousStatus = task.status;
-	if (event.status) validateStatusTransition(task, event.status, event);
+	const blocker = normalizeTaskUpdateBlocker(event.blocker);
+	if (blocker && (event.status ?? task.status) !== "blocked") {
+		throw new TaskTransitionError(
+			"Adding a blocker requires task status blocked",
+		);
+	}
+	if (event.status)
+		validateStatusTransition(task, event.status, event, blocker);
 	if (event.stepId || event.stepStatus) updatePlanStep(task, event);
 	recordScopeSignal(task, event);
 	if (event.progress !== undefined)
@@ -298,13 +324,13 @@ function updateTask(
 		task.currentStep = event.currentStep;
 	}
 	if (event.nextAction !== undefined) task.nextAction = event.nextAction;
-	if (event.blocker) {
+	if (blocker) {
 		task.blockers.push({
 			id: `${task.id}-B${task.blockers.length + 1}`,
 			taskId: task.id,
-			reason: event.blocker.reason,
-			blockedBy: event.blocker.blockedBy,
-			neededToUnblock: event.blocker.neededToUnblock,
+			reason: blocker.reason,
+			blockedBy: blocker.blockedBy,
+			neededToUnblock: blocker.neededToUnblock,
 			since: event.createdAt,
 		});
 	}
@@ -319,6 +345,21 @@ function updateTask(
 	recalculateProgress(task);
 	task.updatedAt = event.createdAt;
 	return state;
+}
+
+// The prefix doubles as the stable resolve_warnings key across snapshots.
+const COLLISION_WARNING = "evidence_id_collision: ";
+
+function collisionKey(id: string, alias?: string): string {
+	return `${COLLISION_WARNING}${id} -> ${alias === undefined ? "" : `${alias}.`}`;
+}
+
+export function unresolvedEvidenceCollision(
+	task: Task,
+	id?: string,
+): string | undefined {
+	const prefix = id === undefined ? COLLISION_WARNING : collisionKey(id);
+	return task.warnings.find((warning) => warning.startsWith(prefix));
 }
 
 function addEvidence(
@@ -367,6 +408,18 @@ function addEvidence(
 		recalculateProgress(task);
 		task.updatedAt = event.createdAt;
 		return state;
+	}
+	// Older extension instances restarted their counters at E1. Content
+	// retries above still reuse their original links. Never take a future En.
+	if (task.evidence.some((item) => item.id === evidence.id)) {
+		const original = evidence.id;
+		const used = new Set(task.evidence.map((item) => item.id));
+		let suffix = 2;
+		while (used.has(`${original}~${suffix}`)) suffix++;
+		evidence.id = `${original}~${suffix}`;
+		task.warnings.push(
+			`${collisionKey(original, evidence.id)} Review links and use task_update.resolve_warnings before superseding ${original}.`,
+		);
 	}
 	task.evidence.push(evidence);
 	linkEvidenceToCriteria(task, evidence, event.criterionIds ?? []);
@@ -456,15 +509,35 @@ function validateEvidenceStepLock(
 		);
 	}
 }
+
+// Keep the declared links for content deduplication, but only honor links
+// that predate a target's first unresolved collision. The first alias can
+// itself be a valid rerun of the only failure known at that point.
+export function effectiveSupersedes(
+	task: Task,
+	evidence: TaskEvidence,
+): string[] {
+	const links = evidence.supersedes ?? [];
+	if (!links.length || !task.warnings.length) return links;
+	return links.filter((id) => {
+		const conflict = unresolvedEvidenceCollision(task, id);
+		if (!conflict) return true;
+		for (const item of task.evidence) {
+			if (item.id === evidence.id) return true;
+			if (conflict.startsWith(collisionKey(id, item.id))) return false;
+		}
+		return false;
+	});
+}
+
 function validateEvidenceSupersedes(task: Task, evidence: TaskEvidence): void {
-	const supersededIds = evidence.supersedes ?? [];
-	if (supersededIds.length === 0) return;
+	if (!evidence.supersedes?.length) return;
 	if (evidence.passed !== true) {
 		throw new TaskTransitionError(
 			`Evidence ${evidence.id} must pass to supersede failed evidence`,
 		);
 	}
-	for (const supersededId of unique(supersededIds)) {
+	for (const supersededId of unique(effectiveSupersedes(task, evidence))) {
 		const superseded = requireEvidence(task, supersededId);
 		if (superseded.passed !== false) {
 			throw new TaskTransitionError(
@@ -1153,9 +1226,13 @@ function updatePlanStep(
 	for (const evidenceId of event.stepEvidenceIds ?? []) {
 		requireEvidence(task, evidenceId);
 	}
+	// The observation itself supplied authoritative step links. A later
+	// bare ID in an old step update must not pull in a different step's run.
 	const nextEvidenceIds = unique([
 		...currentStep.evidenceIds,
-		...(event.stepEvidenceIds ?? []),
+		...(event.stepEvidenceIds ?? []).filter(
+			(id) => !unresolvedEvidenceCollision(task, id),
+		),
 	]);
 	if (
 		event.stepStatus === "done" &&
@@ -1221,6 +1298,18 @@ function resolveTaskWarnings(task: Task, warnings: string[]): void {
 		const trimmed = warning.trim();
 		if (!trimmed) continue;
 		const before = task.warnings.length;
+		// Acknowledgement permits new explicit links. It must not retroactively
+		// validate ambiguous references from the old session.
+		if (
+			task.warnings.some(
+				(w) => w.startsWith(COLLISION_WARNING) && w.startsWith(trimmed),
+			)
+		) {
+			for (const evidence of task.evidence) {
+				if (evidence.supersedes?.length)
+					evidence.supersedes = effectiveSupersedes(task, evidence);
+			}
+		}
 		task.warnings = task.warnings.filter(
 			(existing) => existing !== trimmed && !existing.startsWith(trimmed),
 		);
@@ -1270,6 +1359,12 @@ function validateCompletion(
 	}
 	if (task.evidence.length === 0 && !forceReason)
 		throw new TaskTransitionError(`Task ${task.id} has no evidence`);
+	const collision = unresolvedEvidenceCollision(task);
+	if (collision && !forceReason) {
+		throw new TaskTransitionError(
+			`Task ${task.id} needs evidence review: ${collision}`,
+		);
+	}
 	const unresolvedDriftWarning = task.warnings.find((warning) =>
 		/^(off_plan|scope_change):/.test(warning),
 	);
@@ -1368,7 +1463,8 @@ function hasLaterSupersedingPass(
 	return task.evidence.some(
 		(candidate) =>
 			candidate.passed === true &&
-			(candidate.supersedes ?? []).includes(evidence.id) &&
+			candidate.supersedes?.length &&
+			effectiveSupersedes(task, candidate).includes(evidence.id) &&
 			Date.parse(candidate.createdAt) > Date.parse(evidence.createdAt) &&
 			(!scope || isEvidenceLinkedToScope(task, candidate.id, scope)),
 	);
@@ -1397,6 +1493,7 @@ function validateStatusTransition(
 		TaskEvent,
 		{ type: "task.updated" | "task.completed" | "task.cancelled" }
 	>,
+	blocker?: TaskUpdateBlocker,
 ): void {
 	const current = task.status;
 	if (current === nextStatus) return;
@@ -1428,11 +1525,7 @@ function validateStatusTransition(
 	) {
 		throw new TaskTransitionError("Cancelling a task requires a reason");
 	}
-	if (
-		nextStatus === "blocked" &&
-		event.type === "task.updated" &&
-		!event.blocker
-	) {
+	if (nextStatus === "blocked" && event.type === "task.updated" && !blocker) {
 		throw new TaskTransitionError("Blocking a task requires blocker details");
 	}
 	if (

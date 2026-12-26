@@ -9,8 +9,10 @@ import {
 	type TaskStep,
 } from "./model.ts";
 import {
+	effectiveSupersedes,
 	getStepEvidenceContract,
 	hasBlockingFailedEvidence,
+	unresolvedEvidenceCollision,
 } from "./reducer.ts";
 
 const STATUS_ORDER: TaskStatus[] = [
@@ -121,10 +123,10 @@ export function formatTaskList(
 					`  - ${criterion.id} [${criterion.status}] ${compactDetail(criterion.text)}${criterion.evidenceIds.length ? ` evidence:${criterion.evidenceIds.join(",")}` : ""}`,
 			),
 			...task.evidence.map((item) => {
-				const supersedes =
-					item.supersedes && item.supersedes.length > 0
-						? `; supersedes:${item.supersedes.join(",")}`
-						: "";
+				const links = effectiveSupersedes(task, item);
+				const supersedes = links.length
+					? `; supersedes:${links.join(",")}`
+					: "";
 				return `  - ${item.id} evidence ${item.level} ${item.passed}: ${compactDetail(item.summary)}; source:${compactRef(item.quality.source)}; reproducible:${item.quality.reproducible}${supersedes}${item.references.length ? ` (${item.references.map(compactRef).join(", ")})` : ""}`;
 			}),
 		];
@@ -242,10 +244,18 @@ export function buildTaskResume(state: TaskState): TaskResumeContext {
 			(decision) =>
 				`${decision.id}: ${compactDetail(decision.question)} -> ${compactDetail(decision.decision)}`,
 		);
+	const reviewCollision = !step && unresolvedEvidenceCollision(task);
 	const nextAllowedActions = step
 		? getNextAllowedActions(step, blockers.length > 0)
-		: ["task_complete"];
-	const mode = getExecutionMode(task, step, blockers.length > 0, gaps);
+		: reviewCollision
+			? ["task_update"]
+			: ["task_complete"];
+	const mode = getExecutionMode(
+		task,
+		step,
+		blockers.length > 0 || Boolean(reviewCollision),
+		gaps,
+	);
 	const recommendedTool = getRecommendedTool(mode, step);
 	return {
 		...(state.activeTaskId ? { activeTaskId: state.activeTaskId } : {}),
@@ -400,6 +410,8 @@ export function formatTaskNext(state: TaskState): string {
 
 export function getVerificationGaps(task: Task): string[] {
 	const gaps: string[] = [];
+	if (unresolvedEvidenceCollision(task))
+		gaps.push("evidence ID collision needs review");
 	const incompleteStep = (task.planSteps ?? []).find(
 		(step) => step.status !== "done" && step.status !== "skipped",
 	);
@@ -568,6 +580,10 @@ function getMinimumParams(
 			},
 		};
 	}
+	if (recommendedTool === "task_update" && !step) {
+		const warning = unresolvedEvidenceCollision(task);
+		if (warning) return { task_id: task.id, resolve_warnings: [warning] };
+	}
 	if (recommendedTool === "task_update" && step) {
 		return {
 			task_id: task.id,
@@ -625,6 +641,9 @@ function buildResumeInstruction(
 ): string {
 	if (task.status === "blocked") {
 		return "Resolve the blocker with task_update before continuing execution.";
+	}
+	if (!step && unresolvedEvidenceCollision(task)) {
+		return "Review the recovered evidence links, then acknowledge the collision with task_update.resolve_warnings.";
 	}
 	if (!step) {
 		return gaps.length > 0

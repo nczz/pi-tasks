@@ -268,6 +268,7 @@ still include the current conversation snapshot under its side-turn contract.
 - Plan and decomposition quality is assessed from meaning in the source language through the native Pi/OMP model boundary. Caller-supplied `granularityCheck` fields are not accepted, and `allowedActions` is optional.
 - Assessment failures are fail-closed and retryable. Rejected calls persist nothing, consume no task/evidence IDs, and never fall back to keyword regexes. Recovery text prints the rejection error once under `Error:` instead of repeating it in the recovery block.
 - Event timestamps remain ordering metadata, while collision-resistant IDs distinguish writes that occur in the same millisecond. Existing version 1/2 histories replay without deduplicating legacy IDs.
+- Evidence and decision IDs continue from the selected branch on restart, resume, and tree navigation. If an older session assigned the same ID to different observations in one task, replay keeps them as e.g. `E1`, `E1~2`, and `E1~3` without editing the session file. Identical retries still deduplicate.
 - Malformed snapshots are rejected atomically: replay keeps the last valid state and reports the skipped entry instead of replacing state with an incomplete snapshot.
 - A failed evidence occurrence is reusable only while unresolved. After a passing rerun explicitly supersedes it, an identical later failure is recorded as a new blocker. Post-commit UI or tool-activation failures return a persisted-mutation warning rather than telling the caller to retry.
 - Blocked and review tasks remain selected until completion or cancellation, so resume guidance targets the existing task and blocker.
@@ -281,11 +282,19 @@ still include the current conversation snapshot under its side-turn contract.
 - Required criteria are not satisfied
 - A criterion is satisfied without evidence
 - Unresolved blockers remain
-- Unresolved scope drift warnings remain
+- Unresolved scope drift or evidence ID collision warnings remain
 - All evidence is only `not_verified`
 - Linked failing step/criterion evidence remains unresolved by a later passing `supersedes` rerun
 
 Forced completion requires `force_with_reason` and produces a low-confidence warning.
+
+If Pi reports an evidence ID collision, inspect the task and its links with
+`/tasks detail`. An earlier completion may be skipped. After review, acknowledge
+the relevant warning with `task_update` (for example,
+`resolve_warnings: ["evidence_id_collision: E1 ->"]`). Acknowledgement does not
+clear failed runs. A rerun that referred to an already ambiguous ID cannot
+resolve those failures: record a fresh check with the explicit failed IDs
+(e.g. `supersedes: ["E1", "E1~2"]`) and their original steps and criteria.
 
 When a rerun passes after an honest failed gate, record the passing `task_evidence`
 with `supersedes: ["<failed evidence id>"]` and the same linked `step_ids` /

@@ -134,7 +134,230 @@ const decomposeEvent: TaskEvent = {
 	],
 };
 
+function observation(
+	second: number,
+	passed: boolean,
+	id = "E1",
+	supersedes: string[] = [],
+): Extract<TaskEvent, { type: "task.evidence_added" }> {
+	return {
+		version: 1,
+		id: `run-${second}`,
+		type: "task.evidence_added",
+		taskId: "T1",
+		createdAt: `2026-06-18T00:00:0${second}.000Z`,
+		source: "tool",
+		stepIds: ["T1-S1"],
+		criterionIds: ["T1-AC1"],
+		evidence: {
+			id,
+			type: "review",
+			level: "static_read",
+			passed,
+			summary: `Review ${second}`,
+			references: ["review.md"],
+			supersedes,
+		},
+	};
+}
+
+function replay(...events: TaskEvent[]) {
+	return replayBranchEntries(
+		events.map((data) => ({
+			type: "custom",
+			customType: TASK_EVENT_CUSTOM_TYPE,
+			data,
+		})),
+	);
+}
+
 describe("store replay and render helpers", () => {
+	it("retains distinct legacy E1 failures without guessing which one a rerun cleared", () => {
+		const history = [
+			createEvent,
+			observation(1, false),
+			observation(2, false),
+			observation(3, true, "E1", ["E1"]),
+			observation(4, true, "E2"),
+		];
+		const original = structuredClone(history);
+		const { state, malformedEvents } = replay(...history);
+		expect(malformedEvents).toEqual([]);
+		const task = state.tasks.T1;
+		const ids = ["E1", "E1~2", "E1~3", "E2"];
+		expect(task?.evidence.map((item) => item.id)).toEqual(ids);
+		expect(task?.planSteps[0]?.evidenceIds).toEqual(ids);
+		expect(task?.acceptanceCriteria[0]?.evidenceIds).toEqual(ids);
+		expect(buildTaskResume(state).verificationGaps).toContain(
+			"T1-S1 has failing evidence E1,E1~2",
+		);
+		expect(formatTaskResume(state)).toContain("evidence_id_collision: E1");
+		expect(history).toEqual(original);
+
+		const ack = {
+			version: 1,
+			taskId: "T1",
+			source: "tool",
+			type: "task.updated",
+			id: "review",
+			createdAt: "2026-06-18T00:00:05.000Z",
+			resolveWarnings: ["evidence_id_collision:"],
+		} satisfies TaskEvent;
+		expect(
+			buildTaskResume(replay(...history, ack).state).verificationGaps,
+		).toContain("T1-S1 has failing evidence E1,E1~2");
+		const reviewed = replay(
+			...history,
+			ack,
+			observation(6, true, "E3", ["E1", "E1~2"]),
+		);
+		expect(reviewed.malformedEvents).toEqual([]);
+		expect(buildTaskResume(reviewed.state).verificationGaps).toEqual([
+			"T1-S1 step pending",
+		]);
+	});
+
+	it("compares the declared supersedes links before quarantining ambiguous ones", () => {
+		const plain = observation(3, true, "E2");
+		const linked = observation(4, true, "E3", ["E1"]);
+		linked.evidence.summary = plain.evidence.summary;
+		const { state } = replay(
+			createEvent,
+			observation(1, false),
+			observation(2, false),
+			plain,
+			linked,
+		);
+		expect(state.tasks.T1?.evidence.map((item) => item.id)).toEqual([
+			"E1",
+			"E1~2",
+			"E2",
+			"E3",
+		]);
+		expect(buildTaskResume(state).verificationGaps).toContain(
+			"T1-S1 has failing evidence E1,E1~2",
+		);
+	});
+
+	it("still rejects a failed check claiming to supersede an ambiguous ID", () => {
+		const { malformedEvents } = replay(
+			createEvent,
+			observation(1, false),
+			observation(2, false),
+			observation(3, false, "E2", ["E1"]),
+		);
+		expect(malformedEvents[0]).toContain("must pass to supersede");
+	});
+
+	it("deduplicates retries of the first rerun that reused its target ID", () => {
+		const rerun = observation(2, true, "E1", ["E1"]);
+		const { state } = replay(createEvent, observation(1, false), rerun, {
+			...rerun,
+			id: "retry",
+		});
+		expect(state.tasks.T1?.evidence.map((item) => item.id)).toEqual([
+			"E1",
+			"E1~2",
+		]);
+	});
+
+	it("does not copy a previous step's failure into a recovered step", () => {
+		const steps = createEvent.planSteps ?? [];
+		const second = observation(4, true);
+		second.stepIds = ["T1-S2"];
+		const done = {
+			version: 1,
+			id: "first",
+			type: "task.updated",
+			taskId: "T1",
+			createdAt: "2026-06-18T00:00:03.000Z",
+			source: "tool",
+			stepId: "T1-S1",
+			stepStatus: "done",
+			stepEvidenceIds: ["E2"],
+		} satisfies TaskEvent;
+		const { state, malformedEvents } = replay(
+			{ ...createEvent, planSteps: [...steps, ...steps] },
+			observation(1, false),
+			observation(2, true, "E2", ["E1"]),
+			done,
+			second,
+			{ ...done, id: "second", stepId: "T1-S2", stepEvidenceIds: ["E1"] },
+		);
+		expect(malformedEvents).toEqual([]);
+		expect(state.tasks.T1?.planSteps[1]?.evidenceIds).toEqual(["E1~2"]);
+		expect(buildTaskResume(state).verificationGaps).not.toContain(
+			"T1-S2 has failing evidence E1",
+		);
+	});
+
+	it("requires review before accepting a completion with a reused passing ID", () => {
+		const done = {
+			version: 1,
+			id: "step",
+			type: "task.updated",
+			taskId: "T1",
+			createdAt: "2026-06-18T00:00:03.000Z",
+			source: "tool",
+			stepId: "T1-S1",
+			stepStatus: "done",
+			stepEvidenceIds: ["E1"],
+		} satisfies TaskEvent;
+		const complete = {
+			version: 1,
+			id: "complete",
+			type: "task.completed",
+			taskId: "T1",
+			createdAt: "2026-06-18T00:00:04.000Z",
+			source: "tool",
+			evidenceIds: ["E1"],
+			summary: "Both checks passed",
+		} satisfies TaskEvent;
+		const history = [
+			createEvent,
+			observation(1, true),
+			observation(2, true),
+			done,
+		];
+		const result = replay(...history, complete);
+		expect(result.state.tasks.T1?.status).not.toBe("done");
+		expect(buildTaskResume(result.state).recommendedTool).toBe("task_update");
+		expect(buildTaskResume(result.state).minimumParams).toMatchObject({
+			task_id: "T1",
+			resolve_warnings: [
+				expect.stringContaining("evidence_id_collision: E1 ->"),
+			],
+		});
+		expect(result.malformedEvents[0]).toContain("evidence_id_collision");
+		const restored = replay(...history, complete, {
+			version: 1,
+			id: "after-recovery",
+			type: "task.snapshot",
+			taskId: "T1",
+			createdAt: complete.createdAt,
+			source: "system",
+			reason: "compaction",
+			state: snapshotState(result.state),
+			resume: buildTaskResume(result.state),
+		});
+		expect(restored.state.warnings).toEqual(result.state.warnings);
+
+		const reviewed = replay(
+			...history,
+			{
+				version: 1,
+				id: "review",
+				type: "task.updated",
+				taskId: "T1",
+				createdAt: done.createdAt,
+				source: "tool",
+				resolveWarnings: ["evidence_id_collision:"],
+			},
+			complete,
+		);
+		expect(reviewed.state.tasks.T1?.status).toBe("done");
+	});
+
 	it("replays task events from custom branch entries", () => {
 		const result = replayBranchEntries([
 			{ type: "message", id: "m1" },
