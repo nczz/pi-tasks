@@ -434,6 +434,12 @@ describe("registered task tools", () => {
 		expect(schema.properties?.references?.items?.maxLength).toBe(
 			MAX_EVIDENCE_REFERENCE_LENGTH,
 		);
+		expect(schema.properties?.quality?.properties?.reproducible).toMatchObject({
+			type: "boolean",
+			description: expect.stringMatching(
+				/must be true.*user_acceptance.*recorded reply/i,
+			),
+		});
 		expect(schema.properties?.quality?.properties?.source?.maxLength).toBe(
 			MAX_EVIDENCE_REFERENCE_LENGTH,
 		);
@@ -446,6 +452,107 @@ describe("registered task tools", () => {
 		expect(
 			schema.properties?.quality?.properties?.observedOutput?.maxLength,
 		).toBe(MAX_EVIDENCE_OBSERVED_OUTPUT_LENGTH);
+	});
+
+	it("uses references for empty artifactRefs before assessment, deduplication and replay", async () => {
+		const { tools, entries, ctx, store } = createHarness();
+		await execute(
+			requireTool(tools, "task_plan"),
+			{
+				title: "Command evidence",
+				objective: "Verify the service status",
+				acceptance_criteria: ["The service is active"],
+				plan_steps: [
+					{ text: "Run the status command", expectedOutput: "active" },
+				],
+			},
+			ctx,
+		);
+		const evidence = requireTool(tools, "task_evidence");
+		const params = {
+			task_id: "T1",
+			type: "command",
+			level: "e2e_smoke",
+			summary: "The status command returned active",
+			passed: "true",
+			references: ["systemctl is-active example.service", "status.log"],
+			quality: {
+				source: "shell",
+				reproducible: true,
+				verifier: "tool",
+				command: "systemctl is-active example.service",
+				artifactRefs: [],
+				observedOutput: "active",
+			},
+		};
+
+		for (const references of [[], ["   "]]) {
+			const missing = await execute(evidence, { ...params, references }, ctx);
+			expect(missing.isError).toBe(true);
+			expect(missing.content[0]?.text).toContain("artifactRefs are required");
+		}
+		expect(entries).toHaveLength(1);
+
+		const accepted = await execute(evidence, params, ctx);
+		expect(accepted.isError, accepted.content[0]?.text).not.toBe(true);
+		expect(store.getState().tasks.T1.evidence[0]?.quality.artifactRefs).toEqual(
+			params.references,
+		);
+		expect(params.quality.artifactRefs).toEqual([]);
+		const retry = await execute(evidence, params, ctx);
+		expect(retry.content[0]?.text).toContain("Evidence already recorded as E1");
+		expect(entries).toHaveLength(2);
+
+		const replayed = createTaskRuntimeStore();
+		replayed.replay(ctx.sessionManager.getBranch());
+		expect(replayed.getState().tasks.T1.evidence).toEqual(
+			store.getState().tasks.T1.evidence,
+		);
+	});
+
+	it("explains how to recheck user_acceptance without accepting irreproducible evidence", async () => {
+		const { tools, entries, ctx } = createHarness({ dynamicTools: true });
+		await execute(
+			requireTool(tools, "task_plan"),
+			{
+				title: "Operator approval",
+				objective: "Confirm permission for one run",
+				acceptance_criteria: ["The operator approved one run"],
+				initial_steps: ["Check the operator's reply"],
+			},
+			ctx,
+		);
+		const evidence = requireTool(tools, "task_evidence");
+		const params = {
+			task_id: "T1",
+			type: "user_acceptance",
+			level: "external_unverified",
+			summary: "The operator approved one run",
+			passed: "true",
+			references: ["session:reply-1"],
+			quality: {
+				source: "ask_user",
+				reproducible: false,
+				verifier: "user",
+				command: "Read reply-1 in the session",
+				artifactRefs: ["session:reply-1"],
+				observedOutput: "One run approved",
+			},
+		};
+
+		const rejected = await execute(evidence, params, ctx);
+		expect(rejected.isError).toBe(true);
+		expect(rejected.content[0]?.text).toContain("cite the recorded reply");
+		expect(rejected.content[0]?.text).toContain("quality.reproducible");
+		expect(entries).toHaveLength(1);
+
+		const accepted = await execute(
+			evidence,
+			{ ...params, quality: { ...params.quality, reproducible: true } },
+			ctx,
+		);
+		expect(accepted.content[0]?.text).toContain("Recorded evidence E1");
+		expect(entries).toHaveLength(2);
 	});
 
 	it("returns a copyable task_evidence example after quality rejection", async () => {
@@ -1296,7 +1403,7 @@ describe("registered task tools", () => {
 					reproducible: true,
 					verifier: "tool",
 					command: "vitest parser",
-					artifactRefs: ["vitest parser"],
+					artifactRefs: ["parser-report.json"],
 					observedOutput: "1 test passed",
 				},
 			},
@@ -1306,6 +1413,9 @@ describe("registered task tools", () => {
 		const task = store.getState().tasks.T1;
 		expect(task?.planSteps[0]?.evidenceIds).toEqual(["E1"]);
 		expect(task?.acceptanceCriteria[0]?.evidenceIds).toEqual(["E1"]);
+		expect(task?.evidence[0]?.quality.artifactRefs).toEqual([
+			"parser-report.json",
+		]);
 		expect(task?.evidence[0]?.semanticAssessment).toMatchObject({
 			contract: {
 				id: "T1-S1-V1",
