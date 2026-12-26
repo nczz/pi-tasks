@@ -2,6 +2,7 @@ import { registerTaskCommands } from "./src/commands.ts";
 import { createEventId } from "./src/ids.ts";
 import type { TaskEvent } from "./src/model.ts";
 import type { ExtensionAPI, ExtensionContext } from "./src/pi-types.ts";
+import { unresolvedEvidenceCollision } from "./src/reducer.ts";
 import { buildTaskResume } from "./src/render.ts";
 import { createSemanticCapabilityMonitor } from "./src/semantic-capability.ts";
 import {
@@ -38,6 +39,15 @@ export default function (pi: ExtensionAPI) {
 		if (result.malformedEvents.length > 0) {
 			ctx.ui.notify(
 				`pi-tasks skipped ${result.malformedEvents.length} malformed event(s)`,
+				"warning",
+			);
+		}
+		const recovered = Object.values(result.state.tasks).filter((task) =>
+			unresolvedEvidenceCollision(task),
+		);
+		if (recovered.length > 0) {
+			ctx.ui.notify(
+				`pi-tasks recovered conflicting evidence IDs in ${recovered.map((task) => task.id).join(", ")}. Review /tasks detail before completion.`,
 				"warning",
 			);
 		}

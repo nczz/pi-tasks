@@ -321,6 +321,17 @@ function updateTask(
 	return state;
 }
 
+const COLLISION_WARNING = "evidence_id_collision: ";
+
+export function unresolvedEvidenceCollision(
+	task: Task,
+	id?: string,
+): string | undefined {
+	const prefix =
+		id === undefined ? COLLISION_WARNING : `${COLLISION_WARNING}${id} -> `;
+	return task.warnings.find((warning) => warning.startsWith(prefix));
+}
+
 function addEvidence(
 	state: TaskState,
 	event: Extract<TaskEvent, { type: "task.evidence_added" }>,
@@ -347,6 +358,13 @@ function addEvidence(
 		event.stepIds ?? [],
 		event.criterionIds ?? [],
 	);
+	// A bare legacy reference cannot identify one of several earlier failures.
+	// Keep the event intact, but do not clear any of them pending review.
+	if (evidence.passed === true && evidence.supersedes?.length) {
+		evidence.supersedes = evidence.supersedes.filter(
+			(id) => !unresolvedEvidenceCollision(task, id),
+		);
+	}
 	const duplicate = findDuplicateEvidence(task, evidence);
 	if (duplicate) {
 		linkEvidenceToCriteria(task, duplicate, event.criterionIds ?? []);
@@ -367,6 +385,18 @@ function addEvidence(
 		recalculateProgress(task);
 		task.updatedAt = event.createdAt;
 		return state;
+	}
+	// Older extension instances restarted their counters at E1. Content
+	// retries above still reuse their original links. Never take a future En.
+	if (task.evidence.some((item) => item.id === evidence.id)) {
+		const original = evidence.id;
+		const used = new Set(task.evidence.map((item) => item.id));
+		let suffix = 2;
+		while (used.has(`${original}~${suffix}`)) suffix++;
+		evidence.id = `${original}~${suffix}`;
+		task.warnings.push(
+			`${COLLISION_WARNING}${original} -> ${evidence.id}. Review links and use task_update.resolve_warnings before superseding ${original}.`,
+		);
 	}
 	task.evidence.push(evidence);
 	linkEvidenceToCriteria(task, evidence, event.criterionIds ?? []);
@@ -1270,6 +1300,12 @@ function validateCompletion(
 	}
 	if (task.evidence.length === 0 && !forceReason)
 		throw new TaskTransitionError(`Task ${task.id} has no evidence`);
+	const collision = unresolvedEvidenceCollision(task);
+	if (collision && !forceReason) {
+		throw new TaskTransitionError(
+			`Task ${task.id} needs evidence review: ${collision}`,
+		);
+	}
 	const unresolvedDriftWarning = task.warnings.find((warning) =>
 		/^(off_plan|scope_change):/.test(warning),
 	);

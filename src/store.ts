@@ -67,7 +67,8 @@ export function replayBranchEntries(entries: BranchEntry[]): ReplayResult {
 		}
 	}
 	if (malformedEvents.length > 0) {
-		state.warnings.push(...malformedEvents);
+		// A later checkpoint may already include diagnostics from this prefix.
+		state.warnings = [...new Set([...state.warnings, ...malformedEvents])];
 	}
 	return { state, malformedEvents };
 }

@@ -390,6 +390,39 @@ describe("task state event hook", () => {
 		expect(branchEvents.at(-1)).toMatchObject({ decision: { id: "D1" } });
 	});
 
+	it("checkpoints and compacts a recovered collision without duplicating retries", async () => {
+		const retry = { ...failedEvidence, id: "identical-retry" };
+		const collision = {
+			...failedEvidence,
+			id: "different-run",
+			evidence: { ...failedEvidence.evidence, summary: "Another failure" },
+		};
+		const { ctx, handlers, tools, branchEvents, notifications } = createHarness(
+			[createEvent, failedEvidence, retry, collision],
+		);
+		await handlers.get("session_start")?.({}, ctx);
+		await execute(tools.get("task_checkpoint"), {}, ctx);
+		expect(branchEvents.at(-1)?.type).toBe("task.snapshot");
+		await handlers.get("session_before_compact")?.({}, ctx);
+		const snapshot = branchEvents.at(-1);
+		if (snapshot?.type !== "task.snapshot") throw new Error("Missing snapshot");
+		expect(snapshot.reason).toBe("compaction");
+		expect(snapshot.state.tasks.T1?.evidence.map((item) => item.id)).toEqual([
+			"E1",
+			"E1~2",
+		]);
+		expect(snapshot.state.tasks.T1?.warnings).toHaveLength(1);
+		expect(notifications).toContainEqual({
+			type: "warning",
+			message: expect.stringMatching(/evidence.*T1/i),
+		});
+		const restored = createHarness([snapshot]);
+		await restored.handlers.get("session_start")?.({}, restored.ctx);
+		expect(restored.emitted.at(-1)?.state.tasks.T1).toEqual(
+			snapshot.state.tasks.T1,
+		);
+	});
+
 	it("publishes compaction snapshots after persisting them", async () => {
 		const { branchEvents, ctx, emitted, handlers, operations } = createHarness([
 			createEvent,
